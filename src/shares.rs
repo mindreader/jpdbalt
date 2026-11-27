@@ -20,7 +20,7 @@
 //! result is a rough ordering aid; unranked forms are unknown, not zero.
 
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use unicode_width::UnicodeWidthStr;
 
 pub const SCHEMA: &str = "
@@ -145,7 +145,95 @@ pub fn import(conn: &Connection) -> Result<()> {
         "DROP TABLE kana_ev; DROP TABLE kana_key; DROP TABLE rare; DROP TABLE linked_kana;
          DROP TABLE form_term_tags; DROP TABLE jpdb_readingless; DROP TABLE jpdb_kana_link;",
     )?;
+    import_word_rank(conn)?;
     Ok(())
+}
+
+pub const WORD_RANK_SCHEMA: &str = "
+CREATE TABLE word_rank (
+  seq INTEGER NOT NULL,
+  reading TEXT NOT NULL,
+  score REAL NOT NULL,
+  word_rank INTEGER NOT NULL,
+  PRIMARY KEY (seq, reading)
+) WITHOUT ROWID;";
+
+/// Estimated overall word rank per (sequence, reading): score = Σ 1/(rank+100) over
+/// that group's `spelling_rank` rows (one per distinct attributable spelling), ranked
+/// globally by score descending, ties by sequence then reading. Nothing is borrowed
+/// across readings or sequences.
+pub fn import_word_rank(conn: &Connection) -> Result<usize> {
+    conn.execute_batch(WORD_RANK_SCHEMA)?;
+    Ok(conn.execute(
+        "INSERT INTO word_rank
+         SELECT seq, reading, score, row_number() OVER (ORDER BY score DESC, seq, reading)
+         FROM (SELECT seq, reading, sum(1.0 / (rank + 100)) AS score
+               FROM spelling_rank GROUP BY seq, reading)",
+        [],
+    )?)
+}
+
+/// An eligible form found by a vocabulary search, with its own attributable rank.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub form_id: i64,
+    pub seq: i64,
+    pub spelling: String,
+    pub reading: String,
+    pub spelling_rank: Option<i64>,
+}
+
+/// One vocabulary row: a (sequence, reading) group shown through an eligible form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupWord {
+    pub seq: i64,
+    pub spelling: String,
+    pub reading: String,
+    pub word_rank: Option<i64>,
+    pub gloss: Option<String>,
+}
+
+/// Collapses eligible forms to one row per (sequence, reading), shown through the
+/// best-ranked eligible spelling (unranked last, then spelling) with that form's first
+/// gloss. Sorted by estimated word rank, unscored last, then spelling, reading,
+/// sequence; a spelling+reading already shown by an earlier group is not repeated.
+pub fn collapse(conn: &Connection, cands: Vec<Candidate>) -> Result<Vec<GroupWord>> {
+    use std::collections::{BTreeMap, HashSet};
+    let mut best: BTreeMap<(i64, String), Candidate> = BTreeMap::new();
+    for c in cands {
+        let key = (c.seq, c.reading.clone());
+        let better = |old: &Candidate| {
+            (c.spelling_rank.is_none(), c.spelling_rank, &c.spelling)
+                < (old.spelling_rank.is_none(), old.spelling_rank, &old.spelling)
+        };
+        match best.get(&key) {
+            Some(old) if !better(old) => {}
+            _ => {
+                best.insert(key, c);
+            }
+        }
+    }
+    let mut rank = conn.prepare_cached("SELECT word_rank FROM word_rank WHERE seq = ?1 AND reading = ?2")?;
+    let mut gloss = conn.prepare_cached(
+        "SELECT glosses FROM sense WHERE form_id = ?1 AND glosses <> '[]' ORDER BY sense_no LIMIT 1",
+    )?;
+    let mut out = Vec::with_capacity(best.len());
+    for c in best.into_values() {
+        let word_rank: Option<i64> = rank.query_row(params![c.seq, c.reading], |r| r.get(0)).optional()?;
+        let g: Option<String> = gloss.query_row([c.form_id], |r| r.get(0)).optional()?;
+        let gloss = match g {
+            Some(json) => serde_json::from_str::<Vec<String>>(&json)?.into_iter().next(),
+            None => None,
+        };
+        out.push(GroupWord { seq: c.seq, spelling: c.spelling, reading: c.reading, word_rank, gloss });
+    }
+    out.sort_by(|a, b| {
+        (a.word_rank.is_none(), a.word_rank, &a.spelling, &a.reading, a.seq)
+            .cmp(&(b.word_rank.is_none(), b.word_rank, &b.spelling, &b.reading, b.seq))
+    });
+    let mut seen = HashSet::new();
+    out.retain(|w| seen.insert((w.spelling.clone(), w.reading.clone())));
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -317,6 +405,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 0, "conflicting, unmatched or unmapped links must not attribute");
+    }
+
+    #[test]
+    fn word_rank_groups_by_sequence_and_reading() {
+        let c = fixture();
+        let wr = |seq: i64, rd: &str| -> (f64, i64) {
+            c.query_row("SELECT score, word_rank FROM word_rank WHERE seq = ?1 AND reading = ?2", params![seq, rd], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+        };
+        // 呉れる group gets くれる 40 (linked) + 呉れる 30172; 暮れる only its own spellings.
+        let (s50, r50) = wr(50, "くれる");
+        assert!((s50 - (1.0 / 140.0 + 1.0 / 30272.0)).abs() < 1e-12);
+        let (s51, r51) = wr(51, "くれる");
+        assert!((s51 - (1.0 / 66401.0 + 1.0 / 7845.0)).abs() < 1e-12);
+        assert!(r50 < r51);
+        // 元/もと is an exact key in two sequences: it gives neither a word score.
+        let (s40, _) = wr(40, "もと");
+        assert!((s40 - 1.0 / 5100.0).abs() < 1e-12, "only 本 counts");
+        let n: i64 = c.query_row("SELECT count(*) FROM word_rank WHERE seq = 41", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        // Groups with no attributable spelling are unscored.
+        let n: i64 = c.query_row("SELECT count(*) FROM word_rank WHERE seq = 52", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        let ranks: Vec<i64> = c.prepare("SELECT word_rank FROM word_rank ORDER BY word_rank").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(ranks, (1..=ranks.len() as i64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn collapse_prefers_eligible_best_form() {
+        let c = fixture();
+        c.execute_batch(
+            "CREATE TABLE sense (form_id INTEGER, sense_no INTEGER, tags TEXT, glosses TEXT);
+             INSERT INTO sense VALUES (14, 1, '', '[\"to give\"]'), (15, 1, '', '[\"to get dark\"]'),
+                                      (1, 1, '', '[\"samurai\"]'), (2, 1, '', '[\"warrior\"]');",
+        )
+        .unwrap();
+        let cand = |id: i64, seq: i64, sp: &str, rd: &str, r: Option<i64>| Candidate {
+            form_id: id, seq, spelling: sp.into(), reading: rd.into(), spelling_rank: r,
+        };
+        // Only 呉れる is eligible in its group (as on a 呉 card), so it is shown, with the
+        // group's rank that includes くれる 40. Two 侍-group forms collapse to the better.
+        let got = collapse(&c, vec![
+            cand(15, 51, "暮れる", "くれる", Some(7745)),
+            cand(14, 50, "呉れる", "くれる", Some(30172)),
+            cand(2, 10, "士", "さむらい", Some(146901)),
+            cand(1, 10, "侍", "さむらい", Some(8648)),
+            cand(16, 52, "繰れる", "くれる", None),
+        ]).unwrap();
+        let rows: Vec<_> = got.iter().map(|w| (w.spelling.as_str(), w.gloss.as_deref())).collect();
+        assert_eq!(rows, [("呉れる", Some("to give")), ("侍", Some("samurai")), ("暮れる", Some("to get dark")), ("繰れる", None)]);
+        assert!(got[3].word_rank.is_none());
     }
 
     #[test]

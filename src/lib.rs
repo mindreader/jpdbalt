@@ -14,7 +14,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: &str = "7";
+pub const SCHEMA_VERSION: &str = "8";
 pub const JMDICT_ZIP: &str = "JMdict_english.zip";
 pub const JPDB_ZIP: &str = "JPDB_v2.2_Frequency_2024-10-13.zip";
 pub const FURIGANA_ZIP: &str = "JmdictFurigana.json.zip";
@@ -589,31 +589,18 @@ pub fn format_entry(e: &Entry) -> String {
     s
 }
 
-/// A compound containing the selected form, deduplicated by spelling + reading.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Vocab {
-    pub spelling: String,
-    pub reading: String,
-    pub jpdb_rank: Option<i64>,
-    pub gloss: Option<String>,
-}
+/// A compound containing the selected form: one (sequence, reading) group shown through
+/// its best-ranked eligible spelling (see [`shares::collapse`]).
+pub type Vocab = shares::GroupWord;
 
-/// Candidate compounds: strictly longer spellings containing `?1`. Substring search
-/// cannot use an index, so this scans `form_key` once (~300k short rows).
+/// Candidate compound forms: strictly longer spellings containing `?1`. Substring
+/// search cannot use an index, so this scans `form` once (~300k short rows).
 pub const VOCAB_SQL: &str = "
-SELECT f.spelling, f.reading, j.rank, r.ruby
+SELECT f.id, f.seq, f.spelling, f.reading, k.rank, r.ruby
 FROM form f
-LEFT JOIN jpdb_rank j ON j.spelling = f.spelling AND j.reading = f.reading
+LEFT JOIN spelling_rank k ON k.seq = f.seq AND k.reading = f.reading AND k.spelling = f.spelling
 LEFT JOIN furigana r ON r.spelling = f.spelling AND r.reading = f.reading
-WHERE instr(f.spelling, ?1) > 0 AND f.spelling <> ?1
-GROUP BY f.spelling, f.reading
-ORDER BY j.rank IS NULL, j.rank, f.spelling, f.reading";
-
-/// First gloss of the lowest sequence that has one, so duplicates resolve consistently.
-pub const VOCAB_GLOSS_SQL: &str = "
-SELECT s.glosses FROM form f JOIN sense s ON s.form_id = f.id
-WHERE f.spelling = ?1 AND f.reading = ?2 AND s.glosses <> '[]'
-ORDER BY f.seq, s.sense_no LIMIT 1";
+WHERE instr(f.spelling, ?1) > 0 AND f.spelling <> ?1";
 
 /// Alignment units `(text chars, reading)`: an annotated ruby span is indivisible,
 /// unannotated kana aligns char by char. `None` when the stored ruby (or, without
@@ -666,32 +653,28 @@ pub fn contains_aligned(spelling: &str, reading: &str, ruby: Option<&str>, part:
 /// Vocabulary containing the selected form's spelling with the same aligned reading.
 pub fn vocabulary(conn: &Connection, spelling: &str, reading: &str) -> Result<Vec<Vocab>> {
     let mut cands = conn.prepare_cached(VOCAB_SQL)?;
-    let mut gloss = conn.prepare_cached(VOCAB_GLOSS_SQL)?;
-    let rows = cands
-        .query_map([spelling], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<String>>(3)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut out = Vec::new();
-    for (sp, rd, rank, ruby) in rows {
-        if !contains_aligned(&sp, &rd, ruby.as_deref(), spelling, reading) {
-            continue;
+    let mut eligible = Vec::new();
+    let mut rows = cands.query([spelling])?;
+    while let Some(r) = rows.next()? {
+        let (sp, rd, ruby): (String, String, Option<String>) = (r.get(2)?, r.get(3)?, r.get(5)?);
+        if contains_aligned(&sp, &rd, ruby.as_deref(), spelling, reading) {
+            eligible.push(shares::Candidate {
+                form_id: r.get(0)?,
+                seq: r.get(1)?,
+                spelling: sp,
+                reading: rd,
+                spelling_rank: r.get(4)?,
+            });
         }
-        let g: Option<String> = gloss.query_row(params![sp, rd], |r| r.get(0)).optional()?;
-        let g = match g {
-            Some(json) => serde_json::from_str::<Vec<String>>(&json)?.into_iter().next(),
-            None => None,
-        };
-        out.push(Vocab { spelling: sp, reading: rd, jpdb_rank: rank, gloss: g });
     }
-    Ok(out)
+    shares::collapse(conn, eligible)
 }
 
 pub fn format_vocab(v: &Vocab) -> String {
     let mut s = format!("  {}【{}】", v.spelling, v.reading);
-    match v.jpdb_rank {
-        Some(rank) => s.push_str(&format!(" rank {}", group_digits(rank))),
-        None => s.push_str(" unranked"),
+    match v.word_rank {
+        Some(rank) => s.push_str(&format!(" word rank {}", group_digits(rank))),
+        None => s.push_str(" no word rank"),
     }
     if let Some(g) = &v.gloss {
         s.push_str(&format!(" — {g}"));

@@ -257,17 +257,13 @@ fn format_reading_mix(conn: &Connection, ch: &str, s: &mut String) -> Result<()>
     Ok(())
 }
 
-/// JPDB-ranked spellings containing `?1` that the lexicon can also look up (a `form`
-/// row exists). Stable order: rank, spelling, reading.
+/// JMdict forms whose spelling contains `?1`, with their attributable spelling rank;
+/// `shares::collapse` turns them into one row per (sequence, reading).
 const VOCAB_SQL: &str = "
-SELECT j.spelling, j.reading, j.rank,
-  (SELECT s.glosses FROM form f JOIN sense s ON s.form_id = f.id
-   WHERE f.spelling = j.spelling AND f.reading = j.reading
-   ORDER BY f.seq, s.sense_no LIMIT 1)
-FROM jpdb_rank j
-WHERE instr(j.spelling, ?1) > 0
-  AND EXISTS (SELECT 1 FROM form f WHERE f.spelling = j.spelling AND f.reading = j.reading)
-ORDER BY j.rank, j.spelling, j.reading";
+SELECT f.id, f.seq, f.spelling, f.reading, k.rank
+FROM form f
+LEFT JOIN spelling_rank k ON k.seq = f.seq AND k.reading = f.reading AND k.spelling = f.spelling
+WHERE instr(f.spelling, ?1) > 0";
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct KanjiStats {
@@ -650,36 +646,44 @@ pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
     }
 
     let mut stmt = conn.prepare_cached(VOCAB_SQL)?;
-    let words = stmt
+    let cands = stmt
         .query_map([&key], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Option<String>>(3)?,
-            ))
+            Ok(crate::shares::Candidate {
+                form_id: r.get(0)?,
+                seq: r.get(1)?,
+                spelling: r.get(2)?,
+                reading: r.get(3)?,
+                spelling_rank: r.get(4)?,
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let words = crate::shares::collapse(conn, cands)?;
     let shown = words.len().min(VOCAB_LIMIT as usize);
-    write!(s, "\nVocabulary by JPDB rank ({shown} of {}):", words.len())?;
+    write!(s, "\nVocabulary by estimated word rank ({shown} of {}):", words.len())?;
     // Columns are padded by terminal display width (CJK cells count 2), so the rank
     // and gloss columns line up on screen.
-    let mut rows = Vec::with_capacity(shown);
-    for (sp, rd, rank, glosses) in words.iter().take(shown) {
-        let first: Option<String> = match glosses {
-            Some(g) => serde_json::from_str::<Vec<String>>(g)?.into_iter().next(),
-            None => None,
-        };
-        rows.push((format!("{sp}【{rd}】"), crate::group_digits(*rank), first));
-    }
+    let rows: Vec<_> = words
+        .iter()
+        .take(shown)
+        .map(|w| (format!("{}【{}】", w.spelling, w.reading), w.word_rank.map(crate::group_digits), &w.gloss))
+        .collect();
     let n_w = shown.to_string().len();
     let word_w = rows.iter().map(|r| r.0.width()).max().unwrap_or(0);
-    let rank_w = rows.iter().map(|r| r.1.len()).max().unwrap_or(0);
+    let digits_w = rows.iter().filter_map(|r| r.1.as_ref().map(String::len)).max().unwrap_or(0);
+    let rank_w = if rows.iter().any(|r| r.1.is_none()) {
+        ("word rank ".len() + digits_w).max("no word rank".len())
+    } else {
+        "word rank ".len() + digits_w
+    };
     for (i, (word, rank, gloss)) in rows.iter().enumerate() {
         let pad = " ".repeat(word_w - word.width());
-        write!(s, "\n  {:>n_w$}. {word}{pad}  rank {rank:>rank_w$}", i + 1)?;
-        if let Some(g) = gloss {
-            write!(s, " — {g}")?;
+        let rank = match rank {
+            Some(d) => format!("word rank {d:>digits_w$}"),
+            None => "no word rank".to_string(),
+        };
+        match gloss {
+            Some(g) => write!(s, "\n  {:>n_w$}. {word}{pad}  {rank:<rank_w$} — {g}", i + 1)?,
+            None => write!(s, "\n  {:>n_w$}. {word}{pad}  {rank}", i + 1)?,
         }
     }
     Ok(Some(s))
@@ -806,9 +810,26 @@ mod tests {
 </kanji>
 </kanjivg>"#;
 
+    /// Lexicon fixture plus derived ranks: every keyed rank with a form is attributable.
+    fn load_lexicon(conn: &Connection) {
+        conn.execute_batch(LEXICON_FIXTURE).unwrap();
+        conn.execute_batch(crate::shares::SCHEMA).unwrap();
+        derive_ranks(conn);
+    }
+
+    fn derive_ranks(conn: &Connection) {
+        conn.execute_batch(
+            "DELETE FROM spelling_rank; DROP TABLE IF EXISTS word_rank;
+             INSERT INTO spelling_rank SELECT f.seq, f.reading, f.spelling, j.rank, 0
+               FROM form f JOIN jpdb_rank j ON j.spelling = f.spelling AND j.reading = f.reading;",
+        )
+        .unwrap();
+        crate::shares::import_word_rank(conn).unwrap();
+    }
+
     fn fixture_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(LEXICON_FIXTURE).unwrap();
+        load_lexicon(&conn);
         conn.execute_batch(SCHEMA).unwrap();
         import_study_freq(&conn).unwrap();
         import_reading_mix(&conn, &json!([])).unwrap();
@@ -838,12 +859,41 @@ mod tests {
 Components (KanjiVG):
   彳
   寺  Buddhist temple
-Vocabulary by JPDB rank (4 of 4):
-  1. 待つ【まつ】        rank   102 — to wait
-  2. 期待【きたい】      rank   428 — expectation
-  3. 招待【しょうたい】  rank 4,712
-  4. 待遇【たいぐう】    rank 7,805 — treatment";
+Vocabulary by estimated word rank (4 of 4):
+  1. 待つ【まつ】        word rank 1 — to wait
+  2. 期待【きたい】      word rank 2 — expectation
+  3. 招待【しょうたい】  word rank 3
+  4. 待遇【たいぐう】    word rank 4 — treatment";
         assert_eq!(card, expected);
+    }
+
+    #[test]
+    fn unscored_vocab_rows_say_no_word_rank() {
+        let conn = fixture_db();
+        // 待合/まちあい is an exact key shared by two sequences: no attributable rank.
+        conn.execute_batch(
+            "INSERT INTO form VALUES (5, 50, '待合', 'まちあい'), (6, 51, '待合', 'まちあい');
+             INSERT INTO sense VALUES (5, 1, 'n', '[\"waiting room\"]');
+             INSERT INTO jpdb_rank VALUES ('待合', 'まちあい', 3);
+             DELETE FROM spelling_rank; DROP TABLE word_rank;
+             INSERT INTO spelling_rank SELECT f.seq, f.reading, f.spelling, j.rank, 0
+               FROM form f JOIN jpdb_rank j ON j.spelling = f.spelling AND j.reading = f.reading
+               WHERE f.spelling <> '待合';",
+        )
+        .unwrap();
+        crate::shares::import_word_rank(&conn).unwrap();
+        let card = lookup(&conn, '待').unwrap().unwrap();
+        assert!(
+            card.ends_with(
+                "Vocabulary by estimated word rank (5 of 5):
+  1. 待つ【まつ】        word rank 1  — to wait
+  2. 期待【きたい】      word rank 2  — expectation
+  3. 招待【しょうたい】  word rank 3
+  4. 待遇【たいぐう】    word rank 4  — treatment
+  5. 待合【まちあい】    no word rank — waiting room"
+            ),
+            "{card}"
+        );
     }
 
     #[test]
@@ -857,7 +907,7 @@ Vocabulary by JPDB rank (4 of 4):
             "{card}"
         );
         assert!(
-            card.ends_with("Vocabulary by JPDB rank (0 of 0):"),
+            card.ends_with("Vocabulary by estimated word rank (0 of 0):"),
             "{card}"
         );
         assert_eq!(lookup(&conn, 'あ').unwrap(), None);
@@ -892,18 +942,20 @@ Vocabulary by JPDB rank (4 of 4):
              INSERT INTO jpdb_rank VALUES ('ABC待ち', 'えーびーしーまち', 1);",
         )
         .unwrap();
+        derive_ranks(&conn);
         let card = lookup(&conn, '待').unwrap().unwrap();
-        let table = "Vocabulary by JPDB rank (10 of 11):
-   1. ABC待ち【えーびーしーまち】  rank       1 — abc wait
-   2. 待00【x】                    rank       1
-   3. 待01【x】                    rank      22
-   4. 待つ【まつ】                 rank     102 — to wait
-   5. 待02【x】                    rank     333
-   6. 期待【きたい】               rank     428 — expectation
-   7. 待03【x】                    rank   4,444
-   8. 招待【しょうたい】           rank   4,712
-   9. 待遇【たいぐう】             rank   7,805 — treatment
-  10. 待04【x】                    rank 123,456";
+        // Equal scores (待00 and ABC待ち, both rank 1) tie-break by sequence.
+        let table = "Vocabulary by estimated word rank (10 of 11):
+   1. 待00【x】                    word rank  1
+   2. ABC待ち【えーびーしーまち】  word rank  2 — abc wait
+   3. 待01【x】                    word rank  3
+   4. 待つ【まつ】                 word rank  4 — to wait
+   5. 待02【x】                    word rank  5
+   6. 期待【きたい】               word rank  6 — expectation
+   7. 待03【x】                    word rank  7
+   8. 招待【しょうたい】           word rank  8
+   9. 待遇【たいぐう】             word rank  9 — treatment
+  10. 待04【x】                    word rank 10";
         assert!(card.ends_with(table), "{card}");
         let rows: Vec<&str> = table.lines().skip(1).collect();
         let col = |r: &str, pat: &str| r[..r.find(pat).unwrap()].width();
@@ -914,7 +966,7 @@ Vocabulary by JPDB rank (4 of 4):
         );
         let glossed: Vec<_> = rows.iter().filter(|r| r.contains(" — ")).collect();
         assert!(
-            glossed.iter().all(|r| col(r, " — ") == col(rows[0], " — ")),
+            glossed.iter().all(|r| col(r, " — ") == col(glossed[0], " — ")),
             "{card}"
         );
     }
@@ -935,7 +987,7 @@ Vocabulary by JPDB rank (4 of 4):
     #[test]
     fn used_in_literal_direct_nested_and_order() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(LEXICON_FIXTURE).unwrap();
+        load_lexicon(&conn);
         conn.execute_batch(SCHEMA).unwrap();
         let bank = json!([
             ["京", "", "", "", ["capital", "10**16"], {"freq": "74"}],
@@ -983,7 +1035,7 @@ Vocabulary by JPDB rank (4 of 4):
     #[test]
     fn component_meanings_use_exact_glyph_only() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(LEXICON_FIXTURE).unwrap();
+        load_lexicon(&conn);
         conn.execute_batch(SCHEMA).unwrap();
         import_study_freq(&conn).unwrap();
         import_reading_mix(&conn, &json!([])).unwrap();
@@ -1059,6 +1111,8 @@ Vocabulary by JPDB rank (4 of 4):
              CREATE TABLE sense (form_id INTEGER, sense_no INTEGER, tags TEXT, glosses TEXT);",
         )
         .unwrap();
+        conn.execute_batch(crate::shares::SCHEMA).unwrap();
+        crate::shares::import_word_rank(&conn).unwrap();
         let bank = json!([["人", "ジン", "ひと", "", ["person"], {"freq": "5"}]]);
         import_kanjidic_bank(&conn, &bank).unwrap();
         let card = lookup(&conn, '人').unwrap().unwrap();
@@ -1072,7 +1126,7 @@ Vocabulary by JPDB rank (4 of 4):
     #[test]
     fn reading_mix_alignment_dedup_threshold_and_unknown() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(LEXICON_FIXTURE).unwrap();
+        load_lexicon(&conn);
         conn.execute_batch(SCHEMA).unwrap();
         import_study_freq(&conn).unwrap();
         // まち's raw share is just under 2% but rounds to 2%: it must stay Rare.

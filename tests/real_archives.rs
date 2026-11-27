@@ -127,19 +127,55 @@ fn real_archives_import_and_exact_lookup() {
     // Only one attributable ranked spelling for 最も/もっとも: no comparison.
     assert!(jpdbalt::shares::spelling_shares(&conn, 1293700, "もっとも").unwrap().is_empty());
 
-    // Vocabulary for 付く/つく: aligned つく compounds only, ranked, no self, no 着く.
+    // Vocabulary for 付く/つく: aligned つく compounds only, one row per sequence+reading,
+    // by estimated word rank; no self, no 着く-only spelling.
     let v = jpdbalt::vocabulary(&conn, "付く", "つく").unwrap();
     let pos = |s: &str| v.iter().position(|x| x.spelling == s);
     let (a, b, c) = (pos("気が付く").unwrap(), pos("張り付く").unwrap(), pos("凍り付く").unwrap());
     assert!(a < b && b < c, "{a} {b} {c}");
-    assert_eq!(
-        (v[a].jpdb_rank, v[b].jpdb_rank, v[c].jpdb_rank),
-        (Some(3278), Some(5956), Some(11544))
-    );
-    assert!(v.iter().all(|x| x.spelling != "付く" && !x.spelling.contains("着く")));
+    assert!(v.iter().all(|x| x.spelling != "付く" && x.spelling.contains("付く")));
     assert!(pos("気付く").is_none() && pos("色付く").is_none(), "づく readings must be excluded");
-    let ranks: Vec<_> = v.iter().map(|x| x.jpdb_rank.unwrap_or(i64::MAX)).collect();
+    let ranks: Vec<_> = v.iter().map(|x| x.word_rank.unwrap_or(i64::MAX)).collect();
     assert!(ranks.windows(2).all(|w| w[0] <= w[1]));
+    // 傷付く and 疵付く share a sequence: collapsed to the better-ranked 傷付く.
+    assert!(pos("傷付く").is_some() && pos("疵付く").is_none());
+    let mut groups: Vec<_> = v.iter().map(|x| (x.seq, &x.reading)).collect();
+    let n = groups.len();
+    groups.sort();
+    groups.dedup();
+    assert_eq!(groups.len(), n);
+    // Word rank sums attributable spellings per sequence+reading: 呉れる's group has
+    // くれる 40, 暮れる's doesn't; the 呉 card shows the eligible 呉れる with that rank.
+    let wr = |seq: i64| -> (f64, i64) {
+        conn.query_row("SELECT score, word_rank FROM word_rank WHERE seq = ?1 AND reading = 'くれる'", [seq], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap()
+    };
+    let ((give, give_rank), (dark, _)) = (wr(1269130), wr(1514960));
+    assert!(give > 1.0 / 140.0 && dark < 1.0 / 140.0, "{give} {dark}");
+    // 呉/ご is one exact JPDB key (20,360) in two sequences (Wu, soybean): direct lookup
+    // keeps the spelling rank, but it confers no word rank; Wu has no other evidence.
+    let go = jpdbalt::lookup(&conn, "呉", Some("ご")).unwrap();
+    assert_eq!(go.iter().map(|e| e.jpdb_rank).collect::<Vec<_>>(), [Some(20360), Some(20360)]);
+    let n: i64 = conn
+        .query_row("SELECT count(*) FROM spelling_rank WHERE spelling = '呉' AND reading = 'ご'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+    let unscored: Vec<i64> = go
+        .iter()
+        .filter(|e| {
+            conn.query_row("SELECT count(*) FROM word_rank WHERE seq = ?1 AND reading = 'ご'", [e.seq], |r| r.get::<_, i64>(0))
+                .unwrap()
+                == 0
+        })
+        .map(|e| e.seq)
+        .collect();
+    assert_eq!(unscored, [2836255]);
+    let card = jpdbalt::kanji::lookup(&conn, '呉').unwrap().unwrap();
+    let first = card.lines().skip_while(|l| !l.starts_with("Vocabulary")).nth(1).unwrap();
+    assert!(first.contains("1. 呉れる【くれる】") && first.contains("word rank"), "{card}");
+    assert!(first.contains(&format!(" {} — to give", jpdbalt::group_digits(give_rank))), "{first}");
     // 朝日/あさひ exists under two sequences but is listed once, with a gloss.
     let v = jpdbalt::vocabulary(&conn, "朝", "あさ").unwrap();
     let hits: Vec<_> = v.iter().filter(|x| x.spelling == "朝日" && x.reading == "あさひ").collect();
