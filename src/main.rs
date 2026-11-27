@@ -6,7 +6,8 @@ use std::time::Instant;
 const USAGE: &str = "usage:
   jpdbalt import --sources DIR --db PATH
   jpdbalt lookup --db PATH [--reading READING] [--pick N] [--vocabulary | --meaning] QUERY
-  jpdbalt lookup --db PATH --kanji CHARACTER";
+  jpdbalt lookup --db PATH --kanji CHARACTER
+  jpdbalt lookup --db PATH --used-in-kanji CHARACTER";
 
 /// CJK ideograph blocks (unified, extensions, compatibility), for the kanji-card fallback.
 fn is_han(c: char) -> bool {
@@ -29,7 +30,7 @@ fn run() -> Result<ExitCode> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_default();
     let (mut sources, mut db, mut reading, mut word, mut pick) = (None, None, None, None, None);
-    let (mut vocabulary, mut meaning, mut kanji) = (false, false, false);
+    let (mut vocabulary, mut meaning, mut kanji, mut used_in) = (false, false, false, false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--sources" => sources = Some(PathBuf::from(take_value(&mut args, &a)?)),
@@ -42,6 +43,7 @@ fn run() -> Result<ExitCode> {
             "--vocabulary" => vocabulary = true,
             "--meaning" => meaning = true,
             "--kanji" => kanji = true,
+            "--used-in-kanji" => used_in = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(ExitCode::SUCCESS);
@@ -63,8 +65,23 @@ fn run() -> Result<ExitCode> {
         "lookup" => {
             let Some(word) = word else { bail!("SPELLING_OR_READING is required\n{USAGE}") };
             let conn = jpdbalt::open_readonly(&db)?;
-            if [vocabulary, meaning, kanji].iter().filter(|&&f| f).count() > 1 {
-                bail!("--vocabulary, --meaning and --kanji are mutually exclusive\n{USAGE}");
+            if [vocabulary, meaning, kanji, used_in].iter().filter(|&&f| f).count() > 1 {
+                bail!("--vocabulary, --meaning, --kanji and --used-in-kanji are mutually exclusive\n{USAGE}");
+            }
+            if used_in {
+                if reading.is_some() || pick.is_some() {
+                    bail!("--used-in-kanji does not take --reading or --pick\n{USAGE}");
+                }
+                let Some(ch) = single_char(&word) else {
+                    bail!("--used-in-kanji needs a single character, got {word:?}")
+                };
+                let hosts = jpdbalt::kanji::used_in(&conn, ch)?;
+                if hosts.is_empty() {
+                    eprintln!("no KanjiVG glyph has {ch} as a labeled component");
+                    return Ok(ExitCode::from(1));
+                }
+                println!("{}", jpdbalt::kanji::format_used_in(ch, &hosts));
+                return Ok(ExitCode::SUCCESS);
             }
             if kanji {
                 if reading.is_some() || pick.is_some() {

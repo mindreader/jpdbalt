@@ -469,6 +469,77 @@ pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
     Ok(Some(s))
 }
 
+/// Glyphs whose KanjiVG tree has a non-root group with literal `kvg:element = ?1`
+/// (`kvg:original` aliases ignored), one row per host. direct = some match at depth 1.
+/// Ordered by KANJIDIC newspaper rank, unranked last, then code point. The element
+/// filter scans `kanjivg_group` (~49k rows, a few ms); no index is needed.
+pub const USED_IN_SQL: &str = "
+SELECT g.ch, min(g.depth) = 1, k.meanings, k.freq
+FROM kanjivg_group g LEFT JOIN kanji k ON k.ch = g.ch
+WHERE g.element = ?1 AND g.depth > 0 AND g.ch <> ?1
+GROUP BY g.ch
+ORDER BY k.freq IS NULL, k.freq, g.ch";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Host {
+    pub ch: String,
+    pub direct: bool,
+    /// First KANJIDIC meaning; None when the glyph is not in KANJIDIC or has none.
+    pub meaning: Option<String>,
+    pub freq: Option<i64>,
+}
+
+pub fn used_in(conn: &Connection, ch: char) -> Result<Vec<Host>> {
+    let mut stmt = conn.prepare_cached(USED_IN_SQL)?;
+    let rows = stmt
+        .query_map([ch.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(ch, direct, meanings, freq)| {
+            let meaning = match meanings {
+                Some(m) => serde_json::from_str::<Vec<String>>(&m)?.into_iter().next(),
+                None => None,
+            };
+            Ok(Host {
+                ch,
+                direct,
+                meaning,
+                freq,
+            })
+        })
+        .collect()
+}
+
+pub fn format_used_in(ch: char, hosts: &[Host]) -> String {
+    let direct = hosts.iter().filter(|h| h.direct).count();
+    let mut s = format!(
+        "{ch} as a KanjiVG component: {} glyphs ({direct} direct, {} nested), by KANJIDIC newspaper rank",
+        hosts.len(),
+        hosts.len() - direct
+    );
+    for h in hosts {
+        let rank = h
+            .freq
+            .map_or("unranked".to_string(), |f| format!("rank {f}"));
+        let kind = if h.direct { "direct" } else { "nested" };
+        let _ = write!(s, "\n  {}  {kind}  {rank}", h.ch);
+        match &h.meaning {
+            Some(m) => {
+                let _ = write!(s, " — {m}");
+            }
+            None => s.push_str(" — (not in KANJIDIC)"),
+        }
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,5 +669,66 @@ Vocabulary by JPDB rank (4 of 4):
         );
         assert!(card.contains("\n  10. 待09【x】 rank 1"), "{card}");
         assert!(!card.contains("待10"), "{card}");
+    }
+
+    // Shapes from the real file: 少 direct; 京 under an unlabeled group; 原 under a
+    // labeled CDP group; 光 only via kvg:original; 小 itself as root.
+    const USED_IN_FIXTURE: &str = r#"<kanjivg xmlns:kvg='http://kanjivg.tagaini.net'>
+<kanji id="kvg:kanji_05c0f"><g kvg:element="小"><path d="M0,0"/></g></kanji>
+<kanji id="kvg:kanji_05c11"><g kvg:element="少"><g kvg:element="小" kvg:position="top"/><g kvg:element="丿"/></g></kanji>
+<kanji id="kvg:kanji_04eac"><g kvg:element="京"><g kvg:element="亠"/><g kvg:position="bottom"><g kvg:element="口"/><g kvg:element="小"/></g></g></kanji>
+<kanji id="kvg:kanji_0539f"><g kvg:element="原"><g kvg:element="厂"/><g kvg:element="CDP-8BC4"><g kvg:element="白"/><g kvg:element="小"/></g></g></kanji>
+<kanji id="kvg:kanji_05149"><g kvg:element="光"><g kvg:element="⺌" kvg:original="小"/><g kvg:element="儿"/></g></kanji>
+<kanji id="kvg:kanji_06b73"><g kvg:element="歳"><g kvg:element="止"/><g kvg:element="小"/><g><g kvg:element="小"/></g></g></kanji>
+<kanji id="kvg:kanji_05c16"><g kvg:element="尖"><g kvg:element="小"/><g kvg:element="大"/></g></kanji>
+<kanji id="kvg:kanji_05c13"><g kvg:element="尓"><g kvg:element="小"/></g></kanji>
+</kanjivg>"#;
+
+    #[test]
+    fn used_in_literal_direct_nested_and_order() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(LEXICON_FIXTURE).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let bank = json!([
+            ["京", "", "", "", ["capital", "10**16"], {"freq": "74"}],
+            ["原", "", "", "", ["meadow"], {"freq": "172"}],
+            ["歳", "", "", "", ["year-end"], {"freq": "269"}],
+            ["少", "", "", "", ["few", "little"], {"freq": "287"}],
+            ["尖", "", "", "", ["be pointed"], {}],
+            ["光", "", "", "", ["ray"], {"freq": "1"}]
+        ]);
+        import_kanjidic_bank(&conn, &bank).unwrap();
+        import_kanjivg(&conn, USED_IN_FIXTURE.as_bytes()).unwrap();
+        let hosts = used_in(&conn, '小').unwrap();
+        let got: Vec<_> = hosts
+            .iter()
+            .map(|h| (h.ch.as_str(), h.direct, h.freq))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("京", false, Some(74)),
+                ("原", false, Some(172)),
+                ("歳", true, Some(269)),
+                ("少", true, Some(287)),
+                ("尓", true, None),
+                ("尖", true, None)
+            ]
+        );
+        assert_eq!(
+            format_used_in('小', &hosts),
+            "小 as a KanjiVG component: 6 glyphs (4 direct, 2 nested), by KANJIDIC newspaper rank
+  京  nested  rank 74 — capital
+  原  nested  rank 172 — meadow
+  歳  direct  rank 269 — year-end
+  少  direct  rank 287 — few
+  尓  direct  unranked — (not in KANJIDIC)
+  尖  direct  unranked — be pointed"
+        );
+        assert!(used_in(&conn, '⺌').unwrap().iter().all(|h| h.ch != "小"));
+        assert!(
+            used_in(&conn, '京').unwrap().is_empty(),
+            "roots are not components"
+        );
     }
 }

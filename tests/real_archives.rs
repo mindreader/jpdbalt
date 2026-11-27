@@ -143,6 +143,23 @@ fn real_archives_import_and_exact_lookup() {
     let e = jpdbalt::lookup(&conn, "居る", Some("おる")).unwrap();
     assert!(!e.is_empty() && e.iter().all(|x| x.reading == "おる"));
 
+    // Literal KanjiVG membership of 小: 126 hosts, direct beats nested, ranked first.
+    let t = std::time::Instant::now();
+    let hosts = jpdbalt::kanji::used_in(&conn, '小').unwrap();
+    eprintln!("used_in 小: {:?}", t.elapsed());
+    assert_eq!(hosts.len(), 126);
+    let kind = |c: &str| hosts.iter().find(|h| h.ch == c).map(|h| (h.direct, h.freq));
+    assert_eq!(kind("少"), Some((true, Some(287))));
+    assert_eq!(kind("歳"), Some((true, Some(269))));
+    assert_eq!(kind("京"), Some((false, Some(74))));
+    assert_eq!(kind("原"), Some((false, Some(172))));
+    assert_eq!((kind("小"), kind("光")), (None, None), "no self, no kvg:original alias");
+    let direct: Vec<_> = hosts.iter().filter(|h| h.direct).map(|h| h.ch.as_str()).collect();
+    assert_eq!(direct.len(), 6, "{direct:?}");
+    assert_eq!(hosts.iter().filter(|h| h.freq.is_some()).count(), 51);
+    let key: Vec<_> = hosts.iter().map(|h| (h.freq.is_none(), h.freq, h.ch.clone())).collect();
+    assert!(key.windows(2).all(|w| w[0] < w[1]), "rank order, unranked last");
+
     let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", jpdbalt::meaning::MATCH_SQL)).unwrap();
     let plan: Vec<String> = stmt.query_map(["\"wait\""], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
     eprintln!("{plan:?}");
