@@ -26,33 +26,23 @@ nix develop -c cargo build --release --locked   # target/release/…
 The importer needs these six files, unmodified, in one directory. These commands assume you are in the clone root.
 
 ```sh
-src="$HOME/jpdbalt-sources"
-mkdir -p "$src"
-(
-set -e
-checksums="$PWD/SHA256SUMS"
-cd "$src"
-curl -fLO https://github.com/yomidevs/jmdict-yomitan/releases/download/2026-11-26/JMdict_english.zip
-curl -fLO https://github.com/yomidevs/jmdict-yomitan/releases/download/2026-11-26/KANJIDIC_english.zip
-curl -fLO https://github.com/Doublevil/JmdictFurigana/releases/download/2.3.1%2B2026-11-25/JmdictFurigana.json.zip
-curl -fLO https://github.com/KanjiVG/kanjivg/releases/download/r20260714/kanjivg-20260714.xml.gz
-curl -fLO https://raw.githubusercontent.com/Kuuuube/yomitan-dictionaries/19abbf3328108a3719958f0f2cde13b494262898/dictionaries/JPDB_v2.2_Frequency_2024-10-13.zip
-curl -fLO https://raw.githubusercontent.com/Kuuuube/yomitan-dictionaries/19abbf3328108a3719958f0f2cde13b494262898/dictionaries/JPDB_v2.2_Frequency_Kana_2024-10-13.zip
-sha256sum -c --ignore-missing "$checksums"
-)
+./result/bin/jpdbalt sources fetch --sources ./dictionaries
+(cd ./dictionaries && sha256sum -c --ignore-missing ../SHA256SUMS)
 ```
 
-`SHA256SUMS` also lists two optional references that the importer does not read: `JMdict_english_with_examples.zip` (JMdict with Tatoeba example sentences) and `JPDB_v2.2_Frequency_Kana_Display_Only_2024-10-13.zip`. URLs, row counts, formats and caveats for all eight are in [docs/dictionary-data.md](docs/dictionary-data.md).
+The fetch command is the only runtime command that uses the network. It verifies SHA-256 before publishing each archive, skips existing files that match, and refuses to replace mismatches. For an offline setup, place the six pinned files in `./dictionaries` yourself; see the data guide for URLs and checksums.
+
+[`SHA256SUMS`](SHA256SUMS) also lists two optional references that the importer does not read: `JMdict_english_with_examples.zip` (JMdict with Tatoeba example sentences) and `JPDB_v2.2_Frequency_Kana_Display_Only_2024-10-13.zip`. URLs, row counts, formats and caveats for all eight are in [docs/dictionary-data.md](docs/dictionary-data.md).
 
 **Data licenses.** The archives and their upstream terms are separate from the code.
 - JMdict, KANJIDIC and JmdictFurigana: [EDRDG licence](https://www.edrdg.org/edrdg/licence.html) (CC BY-SA 4.0).
 - KanjiVG: [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/).
-- JPDB ranks: published by [Kuuuube/yomitan-dictionaries](https://github.com/Kuuuube/yomitan-dictionaries#jpdb-v22-frequency) from the [jpdb.io](https://jpdb.io/) corpus, with no explicit data license. Download them for your own use and do not redistribute them. Nix never fetches the JPDB files.
+- JPDB ranks: published by [Kuuuube/yomitan-dictionaries](https://github.com/Kuuuube/yomitan-dictionaries#jpdb-v22-frequency) from the [jpdb.io](https://jpdb.io/) corpus, with no explicit data license. Download them for your own use and do not redistribute them. The Nix input derivations do not fetch the JPDB files.
 
 ## Import and look up
 
 ```sh
-./result/bin/jpdbalt import --sources "$HOME/jpdbalt-sources" --db "$HOME/jpdbalt.sqlite"
+./result/bin/jpdbalt import --sources ./dictionaries --db "$HOME/jpdbalt.sqlite"
 ```
 
 `import` reads the archives without modifying them. It refuses to overwrite an existing `--db` path. It builds a sibling temporary file, checks integrity and only then publishes it under the requested name. The database holds only derived data: to rebuild, delete it and import again (about 10 s). After an upgrade that changes the schema, `lookup` asks you to rebuild.
@@ -76,7 +66,7 @@ From the clone root, start the server in one terminal:
 
 ```sh
 install -d -m 700 ~/.cache/jpdbalt-server
-./result/bin/jpdbalt-server --sources "$HOME/jpdbalt-sources" --cache-dir "$HOME/.cache/jpdbalt-server" --port 7457
+./result/bin/jpdbalt-server --sources ./dictionaries --cache-dir "$HOME/.cache/jpdbalt-server" --port 7457
 ```
 
 Then query it from another terminal:

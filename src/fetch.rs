@@ -177,9 +177,13 @@ pub fn fetch_with(
     let mut bad = Vec::new();
     for pin in pins {
         let path = dir.join(pin.name);
-        if path.symlink_metadata().is_err() {
-            missing.push(pin);
-            continue;
+        match path.symlink_metadata() {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(pin);
+                continue;
+            }
+            Err(e) => return Err(e).with_context(|| format!("checking {}", path.display())),
         }
         if !path.is_file() {
             bad.push(format!("{} exists but is not a regular file", path.display()));
