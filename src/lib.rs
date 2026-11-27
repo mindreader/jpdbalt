@@ -10,7 +10,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: &str = "1";
+pub const SCHEMA_VERSION: &str = "2";
 pub const JMDICT_ZIP: &str = "JMdict_english.zip";
 pub const JPDB_ZIP: &str = "JPDB_v2.2_Frequency_2024-10-13.zip";
 pub const FURIGANA_ZIP: &str = "JmdictFurigana.json.zip";
@@ -48,14 +48,18 @@ CREATE TABLE furigana (
 ) WITHOUT ROWID;
 ";
 
-/// Exact lookup by spelling; `?2` NULL means any reading. Served by `form_key`.
+/// Exact match on spelling OR stored reading; `?2` NULL means any reading. The UNION
+/// of two indexed id probes (`form_key`, `form_reading`) yields each form row once.
+/// Order: JPDB rank ascending, unranked last, then spelling, reading, sequence.
 pub const LOOKUP_SQL: &str = "
 SELECT f.id, f.seq, f.spelling, f.reading, j.rank, r.ruby
 FROM form f
 LEFT JOIN jpdb_rank j ON j.spelling = f.spelling AND j.reading = f.reading
 LEFT JOIN furigana r ON r.spelling = f.spelling AND r.reading = f.reading
-WHERE f.spelling = ?1 AND (?2 IS NULL OR f.reading = ?2)
-ORDER BY j.rank IS NULL, j.rank, f.seq, f.reading";
+WHERE f.id IN (SELECT id FROM form WHERE spelling = ?1
+               UNION SELECT id FROM form WHERE reading = ?1)
+  AND (?2 IS NULL OR f.reading = ?2)
+ORDER BY j.rank IS NULL, j.rank, f.spelling, f.reading, f.seq";
 
 pub const SENSE_SQL: &str =
     "SELECT sense_no, tags, glosses FROM sense WHERE form_id = ?1 ORDER BY sense_no";
@@ -350,7 +354,10 @@ fn build(path: &Path, sources: &Path) -> Result<ImportStats> {
     import_jmdict(&tx, &mut jm, &mut st)?;
     import_jpdb(&tx, &mut jp, &mut st)?;
     import_furigana(&tx, &mut fu, &mut st)?;
-    tx.execute_batch("CREATE UNIQUE INDEX form_key ON form (spelling, reading, seq);")?;
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX form_key ON form (spelling, reading, seq);
+         CREATE INDEX form_reading ON form (reading);",
+    )?;
     {
         let mut ins = tx.prepare("INSERT INTO meta (key, value) VALUES (?1, ?2)")?;
         let s = &st;
@@ -428,11 +435,11 @@ pub fn open_readonly(db: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-pub fn lookup(conn: &Connection, spelling: &str, reading: Option<&str>) -> Result<Vec<Entry>> {
+pub fn lookup(conn: &Connection, query: &str, reading: Option<&str>) -> Result<Vec<Entry>> {
     let mut forms = conn.prepare_cached(LOOKUP_SQL)?;
     let mut senses = conn.prepare_cached(SENSE_SQL)?;
     let rows = forms
-        .query_map(params![spelling, reading], |r| {
+        .query_map(params![query, reading], |r| {
             Ok((r.get::<_, i64>(0)?, Entry {
                 seq: r.get(1)?,
                 spelling: r.get(2)?,
@@ -454,6 +461,19 @@ pub fn lookup(conn: &Connection, spelling: &str, reading: Option<&str>) -> Resul
         out.push(e);
     }
     Ok(out)
+}
+
+/// One shortlist line: `N. spelling【reading】 rank R — first gloss`.
+pub fn format_choice(n: usize, e: &Entry) -> String {
+    let mut s = format!("{n}. {}【{}】", e.spelling, e.reading);
+    match e.jpdb_rank {
+        Some(rank) => s.push_str(&format!(" rank {rank}")),
+        None => s.push_str(" unranked"),
+    }
+    if let Some(g) = e.senses.iter().flat_map(|x| x.glosses.first()).next() {
+        s.push_str(&format!(" — {g}"));
+    }
+    s
 }
 
 pub fn format_entry(e: &Entry) -> String {

@@ -51,10 +51,41 @@ fn real_archives_import_and_exact_lookup() {
 
     // いる: JPDB has only reading-less, duplicated ranks for this key, so none is attached.
     let e = jpdbalt::lookup(&conn, "いる", Some("いる")).unwrap();
-    assert!(!e.is_empty() && e.iter().all(|x| x.jpdb_rank.is_none()), "{e:?}");
+    let literal: Vec<_> = e.iter().filter(|x| x.spelling == "いる").collect();
+    assert!(!literal.is_empty() && literal.iter().all(|x| x.jpdb_rank.is_none()), "{e:?}");
     // 居る/いる and 居る/おる stay separate sequences.
     let seqs: Vec<_> = jpdbalt::lookup(&conn, "居る", None).unwrap().iter().map(|x| (x.seq, x.reading.clone())).collect();
     assert!(seqs.contains(&(1577980, "いる".into())) && seqs.contains(&(1577985, "おる".into())), "{seqs:?}");
+
+    // Reading query: homophones in JPDB rank order, unranked last.
+    let e = jpdbalt::lookup(&conn, "ふるい", None).unwrap();
+    let got: Vec<_> = e.iter().map(|x| (x.spelling.as_str(), x.jpdb_rank)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("古い", Some(1192)),
+            ("旧い", Some(35007)),
+            ("篩", Some(64359)),
+            ("故い", Some(64403)),
+            ("震い", Some(111103)),
+            ("篩い", None)
+        ]
+    );
+    // Literal kana spelling matches both branches but appears once; homophones are kept.
+    let e = jpdbalt::lookup(&conn, "いる", None).unwrap();
+    let mut keys: Vec<_> = e.iter().map(|x| (x.seq, x.spelling.clone(), x.reading.clone())).collect();
+    let n = keys.len();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), n, "duplicate form rows");
+    for s in ["いる", "居る", "要る"] {
+        assert!(e.iter().any(|x| x.spelling == s), "{s} missing");
+    }
+    // --reading filters both branches exactly.
+    let e = jpdbalt::lookup(&conn, "いる", Some("おる")).unwrap();
+    assert!(e.is_empty(), "{e:?}");
+    let e = jpdbalt::lookup(&conn, "居る", Some("おる")).unwrap();
+    assert!(!e.is_empty() && e.iter().all(|x| x.reading == "おる"));
 
     let lookup_params = rusqlite::params!["小学校", "しょうがっこう"];
     for (sql, params) in [(jpdbalt::LOOKUP_SQL, lookup_params), (jpdbalt::SENSE_SQL, rusqlite::params![1])] {
@@ -66,6 +97,10 @@ fn real_archives_import_and_exact_lookup() {
             .collect();
         eprintln!("{plan:?}");
         assert!(plan.iter().all(|p| !p.starts_with("SCAN")), "full scan in {plan:?}");
+        if sql == jpdbalt::LOOKUP_SQL {
+            assert!(plan.iter().any(|p| p.contains("form_key (spelling=?)")), "{plan:?}");
+            assert!(plan.iter().any(|p| p.contains("form_reading (reading=?)")), "{plan:?}");
+        }
     }
     drop(conn);
     std::fs::remove_dir_all(&scratch).unwrap();

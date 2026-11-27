@@ -5,7 +5,7 @@ use std::time::Instant;
 
 const USAGE: &str = "usage:
   jpdbalt import --sources DIR --db PATH
-  jpdbalt lookup --db PATH [--reading READING] SPELLING";
+  jpdbalt lookup --db PATH [--reading READING] [--pick N] SPELLING_OR_READING";
 
 fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
     match args.next() {
@@ -17,12 +17,16 @@ fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
 fn run() -> Result<ExitCode> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_default();
-    let (mut sources, mut db, mut reading, mut word) = (None, None, None, None);
+    let (mut sources, mut db, mut reading, mut word, mut pick) = (None, None, None, None, None);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--sources" => sources = Some(PathBuf::from(take_value(&mut args, &a)?)),
             "--db" => db = Some(PathBuf::from(take_value(&mut args, &a)?)),
             "--reading" => reading = Some(take_value(&mut args, &a)?),
+            "--pick" => match take_value(&mut args, &a)?.parse::<usize>() {
+                Ok(n) if n >= 1 => pick = Some(n),
+                _ => bail!("--pick needs a positive number\n{USAGE}"),
+            },
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(ExitCode::SUCCESS);
@@ -42,15 +46,22 @@ fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         "lookup" => {
-            let Some(word) = word else { bail!("SPELLING is required\n{USAGE}") };
+            let Some(word) = word else { bail!("SPELLING_OR_READING is required\n{USAGE}") };
             let conn = jpdbalt::open_readonly(&db)?;
             let entries = jpdbalt::lookup(&conn, &word, reading.as_deref())?;
             if entries.is_empty() {
                 eprintln!("no exact entry for {word}");
                 return Ok(ExitCode::from(1));
             }
-            for e in &entries {
-                println!("{}", jpdbalt::format_entry(e));
+            match (pick, entries.len()) {
+                (Some(n), len) if n > len => bail!("--pick {n} is out of range; {word} has {len} matches"),
+                (Some(n), _) => println!("{}", jpdbalt::format_entry(&entries[n - 1])),
+                (None, 1) => println!("{}", jpdbalt::format_entry(&entries[0])),
+                (None, _) => {
+                    for (i, e) in entries.iter().enumerate() {
+                        println!("{}", jpdbalt::format_choice(i + 1, e));
+                    }
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
