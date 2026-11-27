@@ -128,16 +128,15 @@ fn run() -> Result<ExitCode> {
                 eprintln!("no exact entry for {word}");
                 return Ok(ExitCode::from(1));
             }
-            let selected = match (pick, entries.len()) {
+            // Shortlist and --pick both count groups (JMdict sequence + reading).
+            let groups = jpdbalt::shortlist::group(&entries);
+            let selected = match (pick, groups.len()) {
                 (Some(n), len) if n > len => bail!("--pick {n} is out of range; {word} has {len} matches"),
-                (Some(n), _) => &entries[n - 1],
-                (None, 1) => &entries[0],
+                (Some(n), _) => &entries[groups[n - 1].primary],
+                (None, 1) => &entries[groups[0].primary],
                 (None, _) => {
-                    for (i, e) in entries.iter().enumerate() {
-                        match &matched {
-                            Some(g) => println!("{}", jpdbalt::meaning::format_choice(i + 1, e, &g[i])),
-                            None => println!("{}", jpdbalt::format_choice(i + 1, e)),
-                        }
+                    for line in jpdbalt::shortlist::format(&entries, &groups, matched.as_deref()) {
+                        println!("{line}");
                     }
                     return Ok(ExitCode::SUCCESS);
                 }

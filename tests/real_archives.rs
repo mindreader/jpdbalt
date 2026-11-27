@@ -127,6 +127,24 @@ fn real_archives_import_and_exact_lookup() {
     // Only one attributable ranked spelling for 最も/もっとも: no comparison.
     assert!(jpdbalt::shares::spelling_shares(&conn, 1293700, "もっとも").unwrap().is_empty());
 
+    // Shortlist groups by sequence + reading: 呉/ご soybean (with 豆油, 豆汁) and Wu stay
+    // separate; the soybean row gets its explaining second gloss; くれる 40 heads its group.
+    let go = jpdbalt::lookup(&conn, "ご", None).unwrap();
+    let groups = jpdbalt::shortlist::group(&go);
+    let lines = jpdbalt::shortlist::format(&go, &groups, None);
+    let soy: Vec<_> = lines.iter().filter(|l| l.contains("呉【ご】")).collect();
+    assert_eq!(soy.len(), 2, "{lines:#?}");
+    assert!(soy[0].contains("also 豆油 (rank 224,150), 豆汁 (rank 231,385)") && soy[0].contains("— go; soy beans"), "{soy:?}");
+    assert!(soy[1].contains("— Wu (region") && !soy[1].contains("also"), "{soy:?}");
+    assert!(lines.iter().all(|l| !l.contains("豆油【")));
+    let gloss_col: Vec<_> = lines.iter().map(|l| unicode_width::UnicodeWidthStr::width(&l[..l.find(" — ").unwrap()])).collect();
+    assert!(gloss_col.windows(2).all(|w| w[0] == w[1]), "{lines:#?}");
+    let kureru = jpdbalt::lookup(&conn, "くれる", None).unwrap();
+    let kg = jpdbalt::shortlist::group(&kureru);
+    let kl = jpdbalt::shortlist::format(&kureru, &kg, None);
+    assert!(kl[0].starts_with("1. くれる【くれる】  rank    40  also 呉れる (rank 30,172)"), "{kl:#?}");
+    assert_eq!((kureru[kg[1].primary].spelling.as_str(), kureru[kg[1].primary].jpdb_rank), ("暮れる", Some(7745)));
+
     // Vocabulary for 付く/つく: aligned つく compounds only, one row per sequence+reading,
     // by estimated word rank; no self, no 着く-only spelling.
     let v = jpdbalt::vocabulary(&conn, "付く", "つく").unwrap();

@@ -4,6 +4,7 @@
 pub mod kanji;
 pub mod meaning;
 pub mod shares;
+pub mod shortlist;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
