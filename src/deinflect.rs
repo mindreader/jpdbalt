@@ -10,7 +10,7 @@
 //! and its `test/language/japanese-transforms.test.js` at the same commit.
 //!
 //! Each rule rewrites a suffix and is guarded by a typed state: it applies only
-//! when the word being undone can be of the rule's input kind (e.g. "-te iru"
+//! when the word being undone can be of the rule's input kind (e.g. "いる"
 //! only undoes something conjugating as an ichidan verb, and yields a te-form).
 //! Terminal forms (past, conditional, …) only apply to the raw input, which
 //! keeps chains grammatical rather than merely string-plausible.
@@ -194,8 +194,8 @@ fn build() -> Vec<Rule> {
 
     // Auxiliaries that attach to the te-form.
     for (te, de) in [("ている", "でいる"), ("てる", "でる")] {
-        r(te, "て", V1X, TE, "-te iru");
-        r(de, "で", V1X, TE, "-te iru");
+        r(te, "て", V1X, TE, "いる");
+        r(de, "で", V1X, TE, "いる");
     }
     r("てしまう", "て", V5UX, TE, "-te shimau");
     r("でしまう", "で", V5UX, TE, "-te shimau");
@@ -384,14 +384,14 @@ mod tests {
     fn causative_and_progressive() {
         yes("離させる", "離す", "v5s", &["causative"]);
         yes("食べさせる", "食べる", "v1", &["causative"]);
-        yes("切っている", "切る", "v5r", &["te-form", "-te iru"]);
-        yes("切ってる", "切る", "v5r", &["te-form", "-te iru"]);
-        yes("切っていた", "切る", "v5r", &["te-form", "-te iru", "past"]);
+        yes("切っている", "切る", "v5r", &["te-form", "いる"]);
+        yes("切ってる", "切る", "v5r", &["te-form", "いる"]);
+        yes("切っていた", "切る", "v5r", &["te-form", "いる", "past"]);
         yes(
             "切っています",
             "切る",
             "v5r",
-            &["te-form", "-te iru", "polite"],
+            &["te-form", "いる", "polite"],
         );
         yes(
             "書かせられた",
