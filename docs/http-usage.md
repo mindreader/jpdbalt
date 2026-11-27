@@ -3,7 +3,8 @@
 ## Server
 
 ```sh
-jpdbalt-server --sources DIR --cache-dir DIR [--port N]   # default port 7457
+install -d -m 700 "$HOME/.cache/jpdbalt-server"
+jpdbalt-server --sources /home/toad/working/jpdbalt --cache-dir "$HOME/.cache/jpdbalt-server" --port 7457
 ```
 
 Binds `127.0.0.1` only; there is no option to bind anything else. One request per connection, `GET` only, no CORS headers, no UI. `Host` must be `127.0.0.1:PORT` or `localhost:PORT` with the exact bound port (DNS-rebinding guard). The request head is capped at 8 KiB and 32 headers, the target at 2048 bytes, with 5 s I/O timeouts and a 10 s head deadline; request bodies are rejected. Four worker threads share one read-only connection.
@@ -14,12 +15,18 @@ Binds `127.0.0.1` only; there is no option to bind anything else. One request pe
 | `GET /v1/lookup` | `q` (required), `mode` = `auto` (default), `meaning`, `kanji`, `vocabulary` or `used-in-kanji`, `reading`, `pick` (positive integer), `kanji_reading` (only with `mode=kanji`) |
 | `GET /v1/entry` | `seq` (integer), `spelling`, `reading` (all required), `vocabulary` = `true` or `false` |
 
+Use a dedicated cache directory, not the source directory or the CLI database. At startup the server checks the six source digests, schema, and executable digest. It reuses the matching service-owned cache or validates a fresh import before replacing it. A failed import leaves the previous database in place and does not start serving it. Requests do not write data.
+
 Queries use form encoding (`%XX` UTF-8, `+` is space). Unknown, duplicate, empty, valueless or control-character parameters are 400s. Errors are JSON `{"error": CODE, "message": TEXT}` with HTTP 400 `bad_request`, 404 `not_found` (missing result or route), 405 `method_not_allowed` (with `Allow: GET`) or 500 `internal` (details only in the server log).
 
 ```sh
 curl 'http://127.0.0.1:7457/v1/lookup?q=tsuku&pick=2'
+curl --get 'http://127.0.0.1:7457/v1/lookup' --data-urlencode 'q=時' \
+  --data 'mode=kanji&kanji_reading=toki'
 curl 'http://127.0.0.1:7457/v1/entry?seq=1347870&spelling=%E5%B0%8F%E5%AD%A6%E6%A0%A1&reading=%E3%81%97%E3%82%87%E3%81%86%E3%81%8C%E3%81%A3%E3%81%93%E3%81%86'
 ```
+
+Lookup returns `kind` (`shortlist`, `entry`, `kanji`, or `used_in_kanji`). Pass a result’s `id` fields verbatim to `/v1/entry` to retrieve that form; `pick` is a position in one query, not an ID. `kanji_reading` takes kana or romaji and returns the full list filtered by that glyph’s exact single-character furigana, before ranking and grouping. It is separate from the whole-word `reading` parameter.
 
 ## Nix
 
@@ -42,4 +49,4 @@ To avoid copying the data into the store, point the module at the directory in p
 }
 ```
 
-The module runs as the `jpdbalt` system user. It mounts `sources` read-only, and the only writable path is the `/var/lib/jpdbalt` state directory used as the dedicated cache. systemd allows IPv4 to localhost only. Firewall settings are not changed. The `jpdbalt` user must be able to read `sources`. A source directory under `/home` is reachable only through that bind mount.
+The module runs as the `jpdbalt` system user. It mounts `sources` read-only, and stores its persistent cache only in the dedicated `/var/lib/jpdbalt` state directory. systemd allows IPv4 to localhost only. Firewall settings are not changed. The `jpdbalt` user must be able to read `sources`. A source directory under `/home` is reachable only through that bind mount.
