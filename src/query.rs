@@ -76,6 +76,41 @@ pub struct Matches {
     pub vias: Option<Vec<Option<Via>>>,
     pub matched: Option<Vec<String>>,
     pub groups: Vec<Group>,
+    /// Set when only a leading part of the query matched (auto mode).
+    pub prefix: Option<Prefix>,
+}
+
+/// Auto-mode prefix match: the query split at a Unicode scalar boundary into the
+/// leading text that matched and the untouched rest, both verbatim.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prefix {
+    pub matched_surface: String,
+    pub remainder: String,
+}
+
+/// Longest prefix tried, in Unicode scalars; also bounds the number of probes.
+pub const MAX_PREFIX_CHARS: usize = 24;
+
+/// Japanese written characters a prefix may consist of: Han, hiragana, katakana and
+/// the marks ー 々 〆 ゝ ゞ ヽ ヾ. Punctuation, Latin and digits end the run.
+pub fn is_japanese_written(c: char) -> bool {
+    crate::kanji::is_han(c)
+        || matches!(c, '\u{3041}'..='\u{3096}' | '\u{309D}'..='\u{309E}' | '\u{30A1}'..='\u{30FA}' | '\u{30FC}'..='\u{30FE}' | '々' | '〆')
+}
+
+/// Proper prefixes of `q` to probe, longest first: within the initial run of
+/// Japanese written characters, at most [`MAX_PREFIX_CHARS`] scalars long.
+pub fn prefix_candidates(q: &str) -> Vec<Prefix> {
+    let total = q.chars().count();
+    let run = q.chars().take_while(|&c| is_japanese_written(c)).count();
+    let longest = run.min(total.saturating_sub(1)).min(MAX_PREFIX_CHARS);
+    (1..=longest)
+        .rev()
+        .map(|n| {
+            let cut = q.char_indices().nth(n).map_or(q.len(), |(i, _)| i);
+            Prefix { matched_surface: q[..cut].to_string(), remainder: q[cut..].to_string() }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +120,7 @@ pub struct EntryView {
     pub via: Option<Via>,
     pub shares: Vec<Share>,
     pub vocabulary: Option<Vec<GroupWord>>,
+    pub prefix: Option<Prefix>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,7 +198,7 @@ pub fn lookup(
 fn by_meaning(conn: &Connection, q: &str, reading: Option<&str>) -> Result<Matches, Error> {
     let hits = crate::meaning::search(conn, q, reading)?;
     let (entries, glosses): (Vec<_>, Vec<_>) = hits.into_iter().map(|h| (h.entry, h.gloss)).unzip();
-    Ok(Matches { entries, vias: None, matched: Some(glosses), groups: Vec::new() })
+    Ok(Matches { entries, vias: None, matched: Some(glosses), groups: Vec::new(), prefix: None })
 }
 
 /// Word-first: exact spelling/reading (romaji converted) plus POS-checked
@@ -173,9 +209,22 @@ fn word_lookup(conn: &Connection, q: &str, mode: Mode, reading: Option<&str>, pi
     let mut m = if mode == Mode::Meaning {
         by_meaning(conn, q, reading)?
     } else {
-        let found = crate::inflected::lookup_inflected(conn, &crate::normalize_query(q), reading)?;
-        let (entries, vias): (Vec<_>, Vec<_>) = found.into_iter().map(|f| (f.entry, f.via)).unzip();
-        let mut m = Matches { entries, vias: Some(vias), matched: None, groups: Vec::new() };
+        let words = |text: &str| -> Result<Matches, Error> {
+            let found = crate::inflected::lookup_inflected(conn, text, reading)?;
+            let (entries, vias): (Vec<_>, Vec<_>) = found.into_iter().map(|f| (f.entry, f.via)).unzip();
+            Ok(Matches { entries, vias: Some(vias), matched: None, groups: Vec::new(), prefix: None })
+        };
+        let mut m = words(&crate::normalize_query(q))?;
+        // Whole query first; on a miss, the longest matching leading Japanese run.
+        if m.entries.is_empty() && mode == Mode::Auto {
+            for p in prefix_candidates(q) {
+                let pm = words(&p.matched_surface)?;
+                if !pm.entries.is_empty() {
+                    m = Matches { prefix: Some(p), ..pm };
+                    break;
+                }
+            }
+        }
         if m.entries.is_empty() && mode == Mode::Auto {
             if let Some(ch) = single_char(q).filter(|&c| crate::kanji::is_han(c) && reading.is_none() && pick.is_none()) {
                 if let Some(card) = crate::kanji::card(conn, ch, None)? {
@@ -201,13 +250,15 @@ fn word_lookup(conn: &Connection, q: &str, mode: Mode, reading: Option<&str>, pi
     };
     let via = m.vias.as_mut().and_then(|v| v[index].take());
     let entry = m.entries.swap_remove(index);
-    Ok(Outcome::Entry(Box::new(view(conn, entry, via, mode == Mode::Vocabulary)?)))
+    let mut v = view(conn, entry, via, mode == Mode::Vocabulary)?;
+    v.prefix = m.prefix;
+    Ok(Outcome::Entry(Box::new(v)))
 }
 
 fn view(conn: &Connection, entry: Entry, via: Option<Via>, vocabulary: bool) -> Result<EntryView, Error> {
     let shares = crate::shares::spelling_shares(conn, entry.seq, &entry.reading)?;
     let vocabulary = if vocabulary { Some(crate::vocabulary(conn, &entry.spelling, &entry.reading)?) } else { None };
-    Ok(EntryView { entry, via, shares, vocabulary })
+    Ok(EntryView { entry, via, shares, vocabulary, prefix: None })
 }
 
 /// Exact form by its stable ID tuple; no normalization, no inflection.
@@ -261,11 +312,21 @@ fn shortlist_json(m: &Matches) -> Value {
             })
         })
         .collect();
-    json!({
+    let mut out = json!({
         "kind": "shortlist",
         "matched_by": if m.matched.is_some() { "meaning" } else { "word" },
         "groups": groups,
-    })
+    });
+    add_prefix(&mut out, &m.prefix);
+    out
+}
+
+/// Prefix fields are present only on prefix matches.
+fn add_prefix(out: &mut Value, p: &Option<Prefix>) {
+    if let (Some(p), Some(o)) = (p, out.as_object_mut()) {
+        o.insert("matched_surface".into(), p.matched_surface.clone().into());
+        o.insert("remainder".into(), p.remainder.clone().into());
+    }
 }
 
 fn vocab_json(w: &GroupWord) -> Value {
@@ -291,7 +352,7 @@ fn entry_view_json(conn: &Connection, v: &EntryView) -> Result<Value, Error> {
         .iter()
         .map(|s| json!({"no": s.no, "tags": s.tags.split_whitespace().collect::<Vec<_>>(), "glosses": s.glosses}))
         .collect();
-    Ok(json!({
+    let mut out = json!({
         "kind": "entry",
         "id": id(e.seq, &e.spelling, &e.reading),
         "rank": e.jpdb_rank,
@@ -300,7 +361,9 @@ fn entry_view_json(conn: &Connection, v: &EntryView) -> Result<Value, Error> {
         "inflection": via_json(&v.via),
         "spelling_shares": shares,
         "vocabulary": v.vocabulary.as_ref().map(|w| w.iter().map(vocab_json).collect::<Vec<_>>()),
-    }))
+    });
+    add_prefix(&mut out, &v.prefix);
+    Ok(out)
 }
 
 fn kanji_json(c: &KanjiCard) -> Value {
@@ -373,4 +436,30 @@ pub fn lookup_json(
 pub fn entry_json(conn: &Connection, seq: i64, spelling: &str, reading: &str, vocabulary: bool) -> Result<Value, Error> {
     let v = entry(conn, seq, spelling, reading, vocabulary)?;
     entry_view_json(conn, &v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn surfaces(q: &str) -> Vec<(String, String)> {
+        prefix_candidates(q).into_iter().map(|p| (p.matched_surface, p.remainder)).collect()
+    }
+
+    #[test]
+    fn prefixes_stay_in_the_leading_japanese_run() {
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(surfaces("行くか"), [s("行く", "か"), s("行", "くか")]);
+        // Punctuation, spaces and Latin end the run; the remainder is kept verbatim.
+        assert_eq!(surfaces("食べた！ ok"), [s("食べた", "！ ok"), s("食べ", "た！ ok"), s("食", "べた！ ok")]);
+        assert_eq!(surfaces("コーヒー々x"), [s("コーヒー々", "x"), s("コーヒー", "々x"), s("コーヒ", "ー々x"), s("コー", "ヒー々x"), s("コ", "ーヒー々x")]);
+        assert!(surfaces("tsukuka").is_empty() && surfaces("wait for").is_empty() && surfaces("「行く」").is_empty());
+        assert!(surfaces("行").is_empty(), "single scalar has no proper prefix");
+        // Fixed cap on prefix length and probe count.
+        let long = "あ".repeat(40);
+        let c = prefix_candidates(&long);
+        assert_eq!(c.len(), MAX_PREFIX_CHARS);
+        assert_eq!(c[0].matched_surface.chars().count(), MAX_PREFIX_CHARS);
+        assert_eq!(c[0].remainder.chars().count(), 40 - MAX_PREFIX_CHARS);
+    }
 }

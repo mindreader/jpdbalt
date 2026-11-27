@@ -26,7 +26,7 @@ curl --get 'http://127.0.0.1:7457/v1/lookup' --data-urlencode 'q=時' \
 curl 'http://127.0.0.1:7457/v1/entry?seq=1347870&spelling=%E5%B0%8F%E5%AD%A6%E6%A0%A1&reading=%E3%81%97%E3%82%87%E3%81%86%E3%81%8C%E3%81%A3%E3%81%93%E3%81%86'
 ```
 
-Lookup returns `kind` (`shortlist`, `entry`, `kanji`, or `used_in_kanji`). Pass a result’s `id` fields verbatim to `/v1/entry` to retrieve that form; `pick` is a position in one query, not an ID. `kanji_reading` takes kana or romaji and returns the full list filtered by that glyph’s exact single-character furigana, before ranking and grouping. It is separate from the whole-word `reading` parameter.
+Lookup returns `kind` (`shortlist`, `entry`, `kanji`, or `used_in_kanji`). When only a leading part of `q` matched in `auto` mode, a shortlist or entry also has `matched_surface` and `remainder` (verbatim; see [prefix fallback](lookup.md)); otherwise those fields are absent. Pass a result’s `id` fields verbatim to `/v1/entry` to retrieve that form; `pick` is a position in one query, not an ID. `kanji_reading` takes kana or romaji and returns the full list filtered by that glyph’s exact single-character furigana, before ranking and grouping. It is separate from the whole-word `reading` parameter.
 
 ## Nix
 

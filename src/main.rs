@@ -114,11 +114,19 @@ fn sources_fetch(mut args: impl Iterator<Item = String>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Readable line for an auto-mode prefix match; texts are printed verbatim.
+fn print_prefix(p: &Option<query::Prefix>) {
+    if let Some(p) = p {
+        println!("matched 「{}」 remainder 「{}」", p.matched_surface, p.remainder);
+    }
+}
+
 fn print_outcome(word: &str, outcome: &Outcome) {
     match outcome {
         Outcome::UsedInKanji { ch, hosts } => println!("{}", jpdbalt::kanji::format_used_in(*ch, hosts)),
         Outcome::Kanji(card) => println!("{}", jpdbalt::kanji::format_card(card)),
         Outcome::Shortlist(m) => {
+            print_prefix(&m.prefix);
             let labels: Option<Vec<Option<String>>> =
                 m.vias.as_ref().map(|v| v.iter().map(|x| x.as_ref().map(|x| x.label())).collect());
             for line in jpdbalt::shortlist::format(&m.entries, &m.groups, m.matched.as_deref(), labels.as_deref()) {
@@ -127,8 +135,10 @@ fn print_outcome(word: &str, outcome: &Outcome) {
         }
         Outcome::Entry(v) => {
             let e = &v.entry;
+            print_prefix(&v.prefix);
+            let surface = v.prefix.as_ref().map_or(word, |p| p.matched_surface.as_str());
             if let Some(via) = &v.via {
-                println!("{word} ← {} ({})", via.base, via.label());
+                println!("{surface} ← {} ({})", via.base, via.label());
             }
             println!("{}", jpdbalt::format_entry(e));
             if !v.shares.is_empty() {

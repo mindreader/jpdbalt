@@ -240,6 +240,35 @@ fn real_archives_import_and_exact_lookup() {
     assert!(matches!(lj("時", "auto", None, None, Some("toki")), Err(QErr::BadRequest(_))));
     assert!(matches!(lj("時", "kanji", None, None, Some("時")), Err(QErr::BadRequest(_))));
     assert!(matches!(lj("小", "kanji", Some("しょう"), None, None), Err(QErr::BadRequest(_))));
+    // Auto prefix fallback: whole query first, then the longest leading Japanese prefix.
+    let pre = lj("行ってしまいましょうか", "auto", None, None, None).unwrap();
+    assert_eq!((pre["kind"].as_str(), pre["matched_surface"].as_str(), pre["remainder"].as_str()),
+        (Some("shortlist"), Some("行ってしまいましょう"), Some("か")));
+    assert_eq!(pre["groups"][0]["id"]["spelling"], "行く");
+    let p1 = lj("行ってしまいましょうか", "auto", None, Some(1), None).unwrap();
+    assert_eq!((p1["kind"].as_str(), p1["id"]["spelling"].as_str()), (Some("entry"), Some("行く")));
+    assert_eq!(p1["inflection"]["labels"], pre["groups"][0]["inflection"]["labels"]);
+    assert_eq!(p1["inflection"]["labels"][0], "te-form");
+    assert_eq!((p1["matched_surface"].as_str(), p1["remainder"].as_str()), (Some("行ってしまいましょう"), Some("か")));
+    let punct = lj("小学校へ行った。", "auto", None, None, None).unwrap();
+    assert_eq!((punct["id"]["spelling"].as_str(), punct["remainder"].as_str()), (Some("小学校"), Some("へ行った。")));
+    let bang = lj("食べた！", "auto", None, None, None).unwrap();
+    assert_eq!((bang["id"]["spelling"].as_str(), bang["matched_surface"].as_str(), bang["remainder"].as_str()), (Some("食べる"), Some("食べた"), Some("！")));
+    // Whole-query matches carry no prefix fields; explicit modes never take prefixes.
+    let nanika = lj("何か", "auto", None, None, None).unwrap();
+    assert!(nanika.get("matched_surface").is_none() && nanika.get("remainder").is_none());
+    assert_eq!(nanika["groups"][0]["id"]["spelling"], "何か");
+    assert!(lj("小学校", "auto", None, None, None).unwrap().get("remainder").is_none());
+    assert!(matches!(lj("行ってしまいましょうか", "vocabulary", None, None, None), Err(QErr::NotFound(_))));
+    assert!(matches!(lj("行ってしまいましょうか", "meaning", None, None, None), Err(QErr::NotFound(_))));
+    // --reading filters prefix probes too; romaji/English are never split.
+    let rd = lj("行ってしまいましょうか", "auto", Some("おこなう"), None, None).unwrap();
+    assert_eq!((rd["id"]["spelling"].as_str(), rd["remainder"].as_str()), (Some("行う"), Some("か")));
+    assert!(matches!(lj("tsukuka", "auto", None, None, None), Err(QErr::NotFound(_))));
+    assert!(lj("whiskers", "auto", None, None, None).unwrap().get("remainder").is_none());
+    let exact = query::entry_json(&conn, 1578850, "行く", "いく", false).unwrap();
+    assert!(exact.get("matched_surface").is_none());
+
     // Auto: lone Han miss falls back to the kanji card; reverse components.
     assert_eq!(lj("亅", "auto", None, None, None).unwrap()["kind"], "kanji");
     assert_eq!(lj("鬱", "auto", None, None, None).unwrap()["kind"], "entry");

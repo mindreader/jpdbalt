@@ -58,7 +58,7 @@ db="$HOME/jpdbalt.sqlite"
 ./result/bin/jpdbalt lookup --db "$db" --used-in-kanji 小          # glyphs with 小 as a KanjiVG component
 ```
 
-Without a flag, lookup tries words first: exact spelling or reading, romaji converted to kana, and deinflection. Only when nothing matches does it fall back to a kanji card for a single character, then to English meanings. Exit status is 0 for a result, 1 for no match and 2 for usage or other errors. Matching, grouping and ordering rules are in [docs/lookup.md](docs/lookup.md).
+Without a flag, lookup tries words first: exact spelling or reading, romaji converted to kana, and deinflection. If the whole query misses, it tries the longest leading run of Japanese characters (`行ってしまいましょうか` → `行ってしまいましょう` + `か`) and shows the matched text and remainder. Only when nothing matches does it fall back to a kanji card for a single character, then to English meanings. Exit status is 0 for a result, 1 for no match and 2 for usage or other errors. Matching, grouping and ordering rules are in [docs/lookup.md](docs/lookup.md).
 
 ## JSON API
 
