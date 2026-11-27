@@ -395,24 +395,19 @@ pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
     );
 
     s.push_str("\nComponents (KanjiVG):");
-    if !groups.iter().any(|g| g.depth > 0 && g.element.is_some()) {
+    // Only literal immediate children of the root; nested groups and children of
+    // unlabeled immediate groups are deliberately not shown (see --used-in-kanji).
+    let direct: Vec<(&Group, &String)> = groups
+        .iter()
+        .filter(|g| g.depth == 1)
+        .filter_map(|g| Some((g, g.element.as_ref()?)))
+        .collect();
+    if direct.is_empty() {
         s.push_str(" none recorded");
     } else {
-        // Depth is re-based on labeled ancestors only, so children of unlabeled
-        // groups are shown at the level the unlabeled group would occupy.
-        let mut open: Vec<i64> = Vec::new();
-        for g in groups.iter().filter(|g| g.depth > 0) {
-            while open.last().is_some_and(|&d| d >= g.depth) {
-                open.pop();
-            }
-            let Some(el) = &g.element else { continue };
-            let level = open.len();
-            open.push(g.depth);
-            let mut line = format!("\n  {}{el}", "  ".repeat(level));
+        for (g, el) in direct {
+            let mut line = format!("\n  {el}");
             let mut notes = Vec::new();
-            if level > 0 {
-                notes.push("nested".to_string());
-            }
             if let Some(o) = &g.original {
                 if o != el {
                     notes.push(format!("form of {o}"));
@@ -616,10 +611,7 @@ mod tests {
   Reading frequency shares: unavailable (installed data has no per-reading counts)
 Components (KanjiVG):
   彳  [left, radical (general)]
-    亻  [nested, form of 人]
   寺  [right, phonetic]
-    土  [nested, top]
-    寸  [nested, bottom]
 Vocabulary by JPDB rank (4 of 4):
   1. 待つ【まつ】 rank 102 — to wait
   2. 期待【きたい】 rank 428 — expectation
@@ -629,12 +621,12 @@ Vocabulary by JPDB rank (4 of 4):
     }
 
     #[test]
-    fn unlabeled_groups_promote_children_and_missing_chars() {
+    fn only_labeled_immediate_groups_and_missing_chars() {
         let conn = fixture_db();
         let card = lookup(&conn, '間').unwrap().unwrap();
         assert!(card.contains("(not in KANJIDIC)"), "{card}");
         assert!(
-            card.contains("\n  門  [radical (general)]\n  日\n"),
+            card.contains("Components (KanjiVG):\n  日\nVocabulary"),
             "{card}"
         );
         assert!(
