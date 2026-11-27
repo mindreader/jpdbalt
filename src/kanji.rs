@@ -1,0 +1,602 @@
+//! Kanji cards: KANJIDIC (Yomitan kanji banks) + KanjiVG component trees, joined at
+//! lookup time with JPDB-ranked vocabulary from the lexicon's `form`/`sense`/`jpdb_rank`.
+
+use anyhow::{anyhow, ensure, Context, Result};
+use quick_xml::events::{BytesStart, Event};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{BufRead, BufReader, Cursor, Read};
+use std::path::Path;
+
+pub const KANJIDIC_ZIP: &str = "KANJIDIC_english.zip";
+pub const KANJIVG_GZ: &str = "kanjivg-20260714.xml.gz";
+/// Vocabulary lines printed per card; the total match count is always shown.
+pub const VOCAB_LIMIT: i64 = 10;
+
+const SCHEMA: &str = "
+-- One row per KANJIDIC character. meanings: JSON array of strings.
+CREATE TABLE kanji (
+  ch TEXT PRIMARY KEY,
+  onyomi TEXT NOT NULL,
+  kunyomi TEXT NOT NULL,
+  tags TEXT NOT NULL,
+  meanings TEXT NOT NULL,
+  strokes INTEGER,
+  grade INTEGER,
+  jlpt INTEGER,
+  freq INTEGER
+) WITHOUT ROWID;
+-- KanjiVG <g> elements in document order. ord 0 / depth 0 is the root group (the
+-- character itself, parent NULL); depth 1 = direct component.
+CREATE TABLE kanjivg_group (
+  ch TEXT NOT NULL,
+  ord INTEGER NOT NULL,
+  parent INTEGER,
+  depth INTEGER NOT NULL,
+  element TEXT,
+  original TEXT,
+  position TEXT,
+  radical TEXT,
+  phon TEXT,
+  part TEXT,
+  variant INTEGER NOT NULL,
+  PRIMARY KEY (ch, ord)
+) WITHOUT ROWID;
+";
+
+/// JPDB-ranked spellings containing `?1` that the lexicon can also look up (a `form`
+/// row exists). Stable order: rank, spelling, reading.
+const VOCAB_SQL: &str = "
+SELECT j.spelling, j.reading, j.rank,
+  (SELECT s.glosses FROM form f JOIN sense s ON s.form_id = f.id
+   WHERE f.spelling = j.spelling AND f.reading = j.reading
+   ORDER BY f.seq, s.sense_no LIMIT 1)
+FROM jpdb_rank j
+WHERE instr(j.spelling, ?1) > 0
+  AND EXISTS (SELECT 1 FROM form f WHERE f.spelling = j.spelling AND f.reading = j.reading)
+ORDER BY j.rank, j.spelling, j.reading";
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct KanjiStats {
+    pub kanji: u64,
+    pub kanjivg_chars: u64,
+    pub kanjivg_groups: u64,
+}
+
+/// Creates the kanji tables inside the caller's transaction and fills them from
+/// `sources`. Expects the lexicon's `meta` table to exist; adds `kanjidic.*`,
+/// `kanjivg.*` and `count.kanji*` keys (plain INSERT, so a second import fails).
+pub fn import(conn: &Connection, sources: &Path) -> Result<()> {
+    let kd_path = sources.join(KANJIDIC_ZIP);
+    let kd_bytes = fs::read(&kd_path).with_context(|| format!("reading {}", kd_path.display()))?;
+    let kv_path = sources.join(KANJIVG_GZ);
+    let kv_bytes = fs::read(&kv_path).with_context(|| format!("reading {}", kv_path.display()))?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(&kd_bytes[..]))
+        .with_context(|| format!("opening zip {}", kd_path.display()))?;
+
+    conn.execute_batch(SCHEMA)?;
+    let mut st = KanjiStats::default();
+    let revision = kanjidic_revision(&mut zip)?;
+    let mut banks: Vec<(u32, String)> = zip
+        .file_names()
+        .filter_map(|n| {
+            Some((
+                n.strip_prefix("kanji_bank_")?
+                    .strip_suffix(".json")?
+                    .parse()
+                    .ok()?,
+                n.to_string(),
+            ))
+        })
+        .collect();
+    banks.sort();
+    ensure!(!banks.is_empty(), "{KANJIDIC_ZIP} has no kanji banks");
+    for (_, bank) in banks {
+        let rows = zip_json(&mut zip, &bank)?;
+        st.kanji +=
+            import_kanjidic_bank(conn, &rows).with_context(|| format!("{KANJIDIC_ZIP}:{bank}"))?;
+    }
+    let gz = flate2::read::GzDecoder::new(&kv_bytes[..]);
+    let (chars, groups) = import_kanjivg(conn, BufReader::new(gz))
+        .with_context(|| format!("parsing {KANJIVG_GZ}"))?;
+    st.kanjivg_chars = chars;
+    st.kanjivg_groups = groups;
+
+    let mut ins = conn.prepare("INSERT INTO meta (key, value) VALUES (?1, ?2)")?;
+    for (k, v) in [
+        ("kanjidic.file", KANJIDIC_ZIP.to_string()),
+        (
+            "kanjidic.sha256",
+            format!("{:x}", Sha256::digest(&kd_bytes)),
+        ),
+        ("kanjidic.revision", revision),
+        ("kanjivg.file", KANJIVG_GZ.to_string()),
+        ("kanjivg.sha256", format!("{:x}", Sha256::digest(&kv_bytes))),
+        ("count.kanji", st.kanji.to_string()),
+        ("count.kanjivg_chars", st.kanjivg_chars.to_string()),
+        ("count.kanjivg_groups", st.kanjivg_groups.to_string()),
+    ] {
+        ins.execute(params![k, v])
+            .with_context(|| format!("meta {k}"))?;
+    }
+    Ok(())
+}
+
+fn zip_json(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, member: &str) -> Result<Value> {
+    let mut f = zip
+        .by_name(member)
+        .with_context(|| format!("{KANJIDIC_ZIP} missing {member}"))?;
+    let mut buf = Vec::with_capacity(f.size() as usize);
+    f.read_to_end(&mut buf)?;
+    let text = std::str::from_utf8(&buf)?;
+    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
+        .with_context(|| format!("parsing {KANJIDIC_ZIP}:{member}"))
+}
+
+fn kanjidic_revision(zip: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<String> {
+    zip_json(zip, "index.json")?
+        .get("revision")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("{KANJIDIC_ZIP} index.json has no revision"))
+}
+
+fn single_char(s: &str) -> Option<char> {
+    let mut it = s.chars();
+    let c = it.next()?;
+    it.next().is_none().then_some(c)
+}
+
+/// Yomitan kanji rows: [char, onyomi, kunyomi, tags, [meanings], {stats}].
+fn import_kanjidic_bank(conn: &Connection, rows: &Value) -> Result<u64> {
+    let mut ins = conn.prepare_cached(
+        "INSERT INTO kanji (ch, onyomi, kunyomi, tags, meanings, strokes, grade, jlpt, freq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?;
+    let mut n = 0;
+    for row in rows
+        .as_array()
+        .ok_or_else(|| anyhow!("bank is not an array"))?
+    {
+        let r = row
+            .as_array()
+            .filter(|r| r.len() == 6)
+            .ok_or_else(|| anyhow!("bad row {row}"))?;
+        let s = |i: usize| {
+            r[i].as_str()
+                .ok_or_else(|| anyhow!("bad field {i} in {row}"))
+        };
+        let ch = s(0)?;
+        ensure!(single_char(ch).is_some(), "not one character: {ch:?}");
+        let meanings: Vec<&str> = r[4]
+            .as_array()
+            .ok_or_else(|| anyhow!("bad meanings in {row}"))?
+            .iter()
+            .map(|m| m.as_str().ok_or_else(|| anyhow!("bad meaning in {row}")))
+            .collect::<Result<_>>()?;
+        let stat = |k: &str| {
+            r[5].get(k)
+                .and_then(Value::as_str)
+                .and_then(|v| v.parse::<i64>().ok())
+        };
+        ins.execute(params![
+            ch,
+            s(1)?,
+            s(2)?,
+            s(3)?,
+            serde_json::to_string(&meanings)?,
+            stat("strokes"),
+            stat("grade"),
+            stat("jlpt"),
+            stat("freq")
+        ])
+        .with_context(|| format!("kanji {ch}"))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn attr(e: &BytesStart, name: &[u8]) -> Result<Option<String>> {
+    for a in e.attributes() {
+        let a = a?;
+        if a.key.as_ref() == name {
+            return Ok(Some(a.unescape_value()?.into_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// Streams KanjiVG, storing every `<g>` per `<kanji id="kvg:kanji_XXXXX">`.
+/// Variant drawings (ids with a `-Suffix`) are skipped; the base drawing is canonical.
+fn import_kanjivg(conn: &Connection, input: impl BufRead) -> Result<(u64, u64)> {
+    let mut ins = conn.prepare_cached(
+        "INSERT INTO kanjivg_group (ch, ord, parent, depth, element, original, position, radical, phon, part, variant)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )?;
+    let mut reader = quick_xml::Reader::from_reader(input);
+    let mut buf = Vec::new();
+    let (mut chars, mut groups) = (0u64, 0u64);
+    let mut current: Option<String> = None;
+    // Open <g> stack of ords; the root group is ord 0.
+    let mut stack: Vec<i64> = Vec::new();
+    let mut next_ord = 0i64;
+    loop {
+        let ev = reader.read_event_into(&mut buf)?;
+        let (e, empty) = match &ev {
+            Event::Start(e) => (e, false),
+            Event::Empty(e) => (e, true),
+            Event::End(e) => {
+                match e.name().as_ref() {
+                    b"g" => {
+                        stack.pop();
+                    }
+                    b"kanji" => current = None,
+                    _ => {}
+                }
+                buf.clear();
+                continue;
+            }
+            Event::Eof => break,
+            _ => {
+                buf.clear();
+                continue;
+            }
+        };
+        match e.name().as_ref() {
+            b"kanji" if !empty => {
+                let id = attr(e, b"id")?.ok_or_else(|| anyhow!("<kanji> without id"))?;
+                let hex = id
+                    .strip_prefix("kvg:kanji_")
+                    .ok_or_else(|| anyhow!("odd kanji id {id}"))?;
+                current = if hex.contains('-') {
+                    None
+                } else {
+                    let cp =
+                        u32::from_str_radix(hex, 16).with_context(|| format!("kanji id {id}"))?;
+                    let c = char::from_u32(cp).ok_or_else(|| anyhow!("kanji id {id}"))?;
+                    chars += 1;
+                    Some(c.to_string())
+                };
+                stack.clear();
+                next_ord = 0;
+            }
+            b"g" if current.is_some() => {
+                let ch = current.as_deref().unwrap();
+                let ord = next_ord;
+                next_ord += 1;
+                {
+                    let a = |n: &[u8]| attr(e, n);
+                    ins.execute(params![
+                        ch,
+                        ord,
+                        stack.last(),
+                        stack.len() as i64,
+                        a(b"kvg:element")?,
+                        a(b"kvg:original")?,
+                        a(b"kvg:position")?,
+                        a(b"kvg:radical")?,
+                        a(b"kvg:phon")?,
+                        a(b"kvg:part")?,
+                        a(b"kvg:variant")?.as_deref() == Some("true"),
+                    ])
+                    .with_context(|| format!("group {ord} of {ch}"))?;
+                    groups += 1;
+                }
+                if !empty {
+                    stack.push(ord);
+                }
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+    ensure!(chars > 0, "no <kanji> entries");
+    Ok((chars, groups))
+}
+
+struct Group {
+    depth: i64,
+    element: Option<String>,
+    original: Option<String>,
+    position: Option<String>,
+    radical: Option<String>,
+    phon: Option<String>,
+    part: Option<String>,
+    variant: bool,
+}
+
+/// Formats the kanji card for `ch`, or None when neither KANJIDIC nor KanjiVG has it.
+pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
+    let key = ch.to_string();
+    let kd = conn
+        .query_row(
+            "SELECT onyomi, kunyomi, tags, meanings, strokes, grade, jlpt, freq FROM kanji WHERE ch = ?1",
+            [&key],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let groups = conn
+        .prepare_cached(
+            "SELECT depth, element, original, position, radical, phon, part, variant
+             FROM kanjivg_group WHERE ch = ?1 ORDER BY ord",
+        )?
+        .query_map([&key], |r| {
+            Ok(Group {
+                depth: r.get(0)?,
+                element: r.get(1)?,
+                original: r.get(2)?,
+                position: r.get(3)?,
+                radical: r.get(4)?,
+                phon: r.get(5)?,
+                part: r.get(6)?,
+                variant: r.get(7)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if kd.is_none() && groups.is_empty() {
+        return Ok(None);
+    }
+
+    let mut s = format!("{ch}  U+{:04X}", ch as u32);
+    match &kd {
+        Some((on, kun, tags, meanings, strokes, grade, jlpt, freq)) => {
+            let meanings: Vec<String> = serde_json::from_str(meanings)?;
+            let dash = |v: &str| {
+                if v.is_empty() {
+                    "-".to_string()
+                } else {
+                    v.to_string()
+                }
+            };
+            write!(
+                s,
+                "\n  On:  {}\n  Kun: {}\n  Meanings: {}",
+                dash(on),
+                dash(kun),
+                dash(&meanings.join("; "))
+            )?;
+            let mut facts = Vec::new();
+            if let Some(v) = strokes {
+                facts.push(format!("strokes {v}"));
+            }
+            if let Some(v) = grade {
+                facts.push(format!("grade {v}"));
+            }
+            if let Some(v) = jlpt {
+                facts.push(format!("old JLPT N{v}"));
+            }
+            match freq {
+                Some(v) => facts.push(format!("KANJIDIC newspaper rank {v}/2500")),
+                None => facts.push("no KANJIDIC newspaper rank".into()),
+            }
+            if !tags.is_empty() {
+                facts.push(tags.clone());
+            }
+            write!(s, "\n  {}", facts.join(" · "))?;
+        }
+        None => s.push_str("\n  (not in KANJIDIC)"),
+    }
+    s.push_str(
+        "\n  Reading frequency shares: unavailable (installed data has no per-reading counts)",
+    );
+
+    s.push_str("\nComponents (KanjiVG):");
+    if !groups.iter().any(|g| g.depth > 0 && g.element.is_some()) {
+        s.push_str(" none recorded");
+    } else {
+        // Depth is re-based on labeled ancestors only, so children of unlabeled
+        // groups are shown at the level the unlabeled group would occupy.
+        let mut open: Vec<i64> = Vec::new();
+        for g in groups.iter().filter(|g| g.depth > 0) {
+            while open.last().is_some_and(|&d| d >= g.depth) {
+                open.pop();
+            }
+            let Some(el) = &g.element else { continue };
+            let level = open.len();
+            open.push(g.depth);
+            let mut line = format!("\n  {}{el}", "  ".repeat(level));
+            let mut notes = Vec::new();
+            if level > 0 {
+                notes.push("nested".to_string());
+            }
+            if let Some(o) = &g.original {
+                if o != el {
+                    notes.push(format!("form of {o}"));
+                }
+            } else if g.variant {
+                notes.push("variant form".into());
+            }
+            if let Some(p) = &g.position {
+                notes.push(p.clone());
+            }
+            if let Some(p) = &g.part {
+                notes.push(format!("part {p}"));
+            }
+            if let Some(r) = &g.radical {
+                notes.push(format!("radical ({r})"));
+            }
+            if let Some(p) = &g.phon {
+                notes.push(if p == el {
+                    "phonetic".into()
+                } else {
+                    format!("phonetic {p}")
+                });
+            }
+            if !notes.is_empty() {
+                write!(line, "  [{}]", notes.join(", "))?;
+            }
+            s.push_str(&line);
+        }
+    }
+
+    let mut stmt = conn.prepare_cached(VOCAB_SQL)?;
+    let words = stmt
+        .query_map([&key], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let shown = words.len().min(VOCAB_LIMIT as usize);
+    write!(s, "\nVocabulary by JPDB rank ({shown} of {}):", words.len())?;
+    for (i, (sp, rd, rank, glosses)) in words.iter().take(shown).enumerate() {
+        write!(s, "\n  {}. {sp}【{rd}】 rank {rank}", i + 1)?;
+        let first: Option<String> = match glosses {
+            Some(g) => serde_json::from_str::<Vec<String>>(g)?.into_iter().next(),
+            None => None,
+        };
+        if let Some(g) = first {
+            write!(s, " — {g}")?;
+        }
+    }
+    Ok(Some(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const LEXICON_FIXTURE: &str = "
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+        CREATE TABLE form (id INTEGER PRIMARY KEY, seq INTEGER NOT NULL, spelling TEXT NOT NULL, reading TEXT NOT NULL);
+        CREATE TABLE sense (form_id INTEGER NOT NULL, sense_no INTEGER NOT NULL, tags TEXT NOT NULL,
+          glosses TEXT NOT NULL, PRIMARY KEY (form_id, sense_no)) WITHOUT ROWID;
+        CREATE TABLE jpdb_rank (spelling TEXT NOT NULL, reading TEXT NOT NULL, rank INTEGER NOT NULL,
+          PRIMARY KEY (spelling, reading)) WITHOUT ROWID;
+        INSERT INTO form VALUES (1, 1430190, '待つ', 'まつ'), (2, 1220540, '期待', 'きたい'),
+          (3, 1, '待遇', 'たいぐう'), (4, 2, '招待', 'しょうたい');
+        INSERT INTO sense VALUES (1, 1, 'v5t', '[\"to wait\",\"to await\"]'), (1, 2, '', '[\"to depend on\"]'),
+          (2, 1, 'n', '[\"expectation\"]'), (3, 1, 'n', '[\"treatment\"]');
+        INSERT INTO jpdb_rank VALUES ('待つ', 'まつ', 102), ('期待', 'きたい', 428),
+          ('待遇', 'たいぐう', 7805), ('招待', 'しょうたい', 4712), ('待ち人', 'まちびと', 50);";
+
+    // Verbatim structure of the 待 entry in kanjivg-20260714.xml (paths trimmed).
+    const KANJIVG_FIXTURE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<kanjivg xmlns:kvg='http://kanjivg.tagaini.net'>
+<kanji id="kvg:kanji_05f85">
+<g id="kvg:05f85" kvg:element="待">
+	<g id="kvg:05f85-g1" kvg:element="彳" kvg:position="left" kvg:radical="general">
+		<path id="kvg:05f85-s1" d="M0,0"/>
+		<g id="kvg:05f85-g2" kvg:element="亻" kvg:variant="true" kvg:original="人">
+			<path id="kvg:05f85-s2" d="M0,0"/>
+		</g>
+	</g>
+	<g id="kvg:05f85-g3" kvg:element="寺" kvg:position="right" kvg:phon="寺">
+		<g id="kvg:05f85-g4" kvg:element="土" kvg:position="top"><path d="M0,0"/></g>
+		<g id="kvg:05f85-g5" kvg:element="寸" kvg:position="bottom"><path d="M0,0"/></g>
+	</g>
+</g>
+</kanji>
+<kanji id="kvg:kanji_05f85-Kaisho">
+<g id="kvg:05f85-Kaisho" kvg:element="待"><g kvg:element="X"/></g>
+</kanji>
+<kanji id="kvg:kanji_04e00">
+<g id="kvg:04e00" kvg:element="一"><path d="M0,0"/></g>
+</kanji>
+<kanji id="kvg:kanji_09593">
+<g id="kvg:09593" kvg:element="間">
+	<g kvg:position="kamae"><g kvg:element="門" kvg:radical="general"/></g>
+	<g kvg:element="日"/>
+</g>
+</kanji>
+</kanjivg>"#;
+
+    fn fixture_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(LEXICON_FIXTURE).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let bank = json!([["待", "タイ", "ま.つ -ま.ち", "jouyou", ["wait", "depend on"],
+            {"freq": "391", "grade": "3", "jlpt": "3", "strokes": "9", "skip": "1-3-6"}]]);
+        assert_eq!(import_kanjidic_bank(&conn, &bank).unwrap(), 1);
+        assert_eq!(
+            import_kanjivg(&conn, KANJIVG_FIXTURE.as_bytes()).unwrap(),
+            (3, 11)
+        );
+        conn
+    }
+
+    #[test]
+    fn card_for_wait() {
+        let conn = fixture_db();
+        let card = lookup(&conn, '待').unwrap().unwrap();
+        let expected = "待  U+5F85
+  On:  タイ
+  Kun: ま.つ -ま.ち
+  Meanings: wait; depend on
+  strokes 9 · grade 3 · old JLPT N3 · KANJIDIC newspaper rank 391/2500 · jouyou
+  Reading frequency shares: unavailable (installed data has no per-reading counts)
+Components (KanjiVG):
+  彳  [left, radical (general)]
+    亻  [nested, form of 人]
+  寺  [right, phonetic]
+    土  [nested, top]
+    寸  [nested, bottom]
+Vocabulary by JPDB rank (4 of 4):
+  1. 待つ【まつ】 rank 102 — to wait
+  2. 期待【きたい】 rank 428 — expectation
+  3. 招待【しょうたい】 rank 4712
+  4. 待遇【たいぐう】 rank 7805 — treatment";
+        assert_eq!(card, expected);
+    }
+
+    #[test]
+    fn unlabeled_groups_promote_children_and_missing_chars() {
+        let conn = fixture_db();
+        let card = lookup(&conn, '間').unwrap().unwrap();
+        assert!(card.contains("(not in KANJIDIC)"), "{card}");
+        assert!(
+            card.contains("\n  門  [radical (general)]\n  日\n"),
+            "{card}"
+        );
+        assert!(
+            card.ends_with("Vocabulary by JPDB rank (0 of 0):"),
+            "{card}"
+        );
+        assert_eq!(lookup(&conn, 'あ').unwrap(), None);
+        let card = lookup(&conn, '一').unwrap().unwrap();
+        assert!(
+            card.contains("Components (KanjiVG): none recorded\n"),
+            "{card}"
+        );
+    }
+
+    #[test]
+    fn vocab_limit_and_stable_order() {
+        let conn = fixture_db();
+        for i in 0..15 {
+            let sp = format!("待{i:02}");
+            conn.execute(
+                "INSERT INTO form (seq, spelling, reading) VALUES (?1, ?2, 'x')",
+                params![100 + i, sp],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO jpdb_rank VALUES (?1, 'x', 1)", [&sp])
+                .unwrap();
+        }
+        let card = lookup(&conn, '待').unwrap().unwrap();
+        assert!(
+            card.contains("(10 of 19):\n  1. 待00【x】 rank 1\n"),
+            "{card}"
+        );
+        assert!(card.contains("\n  10. 待09【x】 rank 1"), "{card}");
+        assert!(!card.contains("待10"), "{card}");
+    }
+}
