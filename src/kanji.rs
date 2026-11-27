@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::Path;
+use unicode_width::UnicodeWidthStr;
 
 pub const KANJIDIC_ZIP: &str = "KANJIDIC_english.zip";
 pub const KANJIVG_GZ: &str = "kanjivg-20260714.xml.gz";
@@ -234,13 +235,21 @@ fn format_reading_mix(conn: &Connection, ch: &str, s: &mut String) -> Result<()>
     }
     let total: f64 = rows.iter().map(|r| r.1).sum();
     let mut rare = Vec::new();
+    let mut major = Vec::new();
     for (kana, score, sp, rd) in &rows {
         let share = score / total;
         if share >= MAJOR_SHARE {
-            write!(s, "\n    ~{:.0}% {kana}  e.g. {sp}【{rd}】", share * 100.0)?;
+            major.push((format!("~{:.0}%", share * 100.0), kana.as_str(), sp, rd));
         } else {
             rare.push(kana.as_str());
         }
+    }
+    // Percent right-aligned, reading padded by display width, like the vocabulary table.
+    let pct_w = major.iter().map(|m| m.0.len()).max().unwrap_or(0);
+    let kana_w = major.iter().map(|m| m.1.width()).max().unwrap_or(0);
+    for (pct, kana, sp, rd) in major {
+        let pad = " ".repeat(kana_w - kana.width());
+        write!(s, "\n    {pct:>pct_w$} {kana}{pad}  e.g. {sp}【{rd}】")?;
     }
     if !rare.is_empty() {
         write!(s, "\n    Rare: {}", rare.join("・"))?;
@@ -583,7 +592,10 @@ pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
                 facts.push(format!("old JLPT N{v}"));
             }
             match freq {
-                Some(v) => facts.push(format!("KANJIDIC newspaper rank {v}")),
+                Some(v) => facts.push(format!(
+                    "KANJIDIC newspaper rank {}",
+                    crate::group_digits(*v)
+                )),
                 None => facts.push("no KANJIDIC newspaper rank".into()),
             }
             if !tags.is_empty() {
@@ -602,7 +614,12 @@ pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
         )
         .optional()?;
     match study {
-        Some(rank) => write!(s, "\n  Estimated frequency: {} (#{rank})", study_band(rank))?,
+        Some(rank) => write!(
+            s,
+            "\n  Estimated frequency: {} (#{})",
+            study_band(rank),
+            crate::group_digits(rank)
+        )?,
         None => s.push_str("\n  Estimated frequency: unknown"),
     }
     format_reading_mix(conn, &key, &mut s)?;
@@ -645,13 +662,23 @@ pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let shown = words.len().min(VOCAB_LIMIT as usize);
     write!(s, "\nVocabulary by JPDB rank ({shown} of {}):", words.len())?;
-    for (i, (sp, rd, rank, glosses)) in words.iter().take(shown).enumerate() {
-        write!(s, "\n  {}. {sp}【{rd}】 rank {rank}", i + 1)?;
+    // Columns are padded by terminal display width (CJK cells count 2), so the rank
+    // and gloss columns line up on screen.
+    let mut rows = Vec::with_capacity(shown);
+    for (sp, rd, rank, glosses) in words.iter().take(shown) {
         let first: Option<String> = match glosses {
             Some(g) => serde_json::from_str::<Vec<String>>(g)?.into_iter().next(),
             None => None,
         };
-        if let Some(g) = first {
+        rows.push((format!("{sp}【{rd}】"), crate::group_digits(*rank), first));
+    }
+    let n_w = shown.to_string().len();
+    let word_w = rows.iter().map(|r| r.0.width()).max().unwrap_or(0);
+    let rank_w = rows.iter().map(|r| r.1.len()).max().unwrap_or(0);
+    for (i, (word, rank, gloss)) in rows.iter().enumerate() {
+        let pad = " ".repeat(word_w - word.width());
+        write!(s, "\n  {:>n_w$}. {word}{pad}  rank {rank:>rank_w$}", i + 1)?;
+        if let Some(g) = gloss {
             write!(s, " — {g}")?;
         }
     }
@@ -714,9 +741,9 @@ pub fn format_used_in(ch: char, hosts: &[Host]) -> String {
         hosts.len() - direct
     );
     for h in hosts {
-        let rank = h
-            .freq
-            .map_or("unranked".to_string(), |f| format!("rank {f}"));
+        let rank = h.freq.map_or("unranked".to_string(), |f| {
+            format!("rank {}", crate::group_digits(f))
+        });
         let kind = if h.direct { "direct" } else { "nested" };
         let _ = write!(s, "\n  {}  {kind}  {rank}", h.ch);
         match &h.meaning {
@@ -812,10 +839,10 @@ Components (KanjiVG):
   彳
   寺  Buddhist temple
 Vocabulary by JPDB rank (4 of 4):
-  1. 待つ【まつ】 rank 102 — to wait
-  2. 期待【きたい】 rank 428 — expectation
-  3. 招待【しょうたい】 rank 4712
-  4. 待遇【たいぐう】 rank 7805 — treatment";
+  1. 待つ【まつ】        rank   102 — to wait
+  2. 期待【きたい】      rank   428 — expectation
+  3. 招待【しょうたい】  rank 4,712
+  4. 待遇【たいぐう】    rank 7,805 — treatment";
         assert_eq!(card, expected);
     }
 
@@ -844,23 +871,52 @@ Vocabulary by JPDB rank (4 of 4):
     #[test]
     fn vocab_limit_and_stable_order() {
         let conn = fixture_db();
-        for i in 0..15 {
+        // Mixed digit lengths and a narrow-Latin spelling; ABC待ち ties 待00 at rank 1
+        // and sorts first by spelling. 待05 is 11th and hidden.
+        for (i, rank) in [1, 22, 333, 4444, 123456, 999999].into_iter().enumerate() {
             let sp = format!("待{i:02}");
             conn.execute(
                 "INSERT INTO form (seq, spelling, reading) VALUES (?1, ?2, 'x')",
-                params![100 + i, sp],
+                params![100 + i as i64, sp],
             )
             .unwrap();
-            conn.execute("INSERT INTO jpdb_rank VALUES (?1, 'x', 1)", [&sp])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO jpdb_rank VALUES (?1, 'x', ?2)",
+                params![sp, rank],
+            )
+            .unwrap();
         }
+        conn.execute_batch(
+            "INSERT INTO form (seq, spelling, reading) VALUES (999, 'ABC待ち', 'えーびーしーまち');
+             INSERT INTO sense VALUES (last_insert_rowid(), 1, '', '[\"abc wait\"]');
+             INSERT INTO jpdb_rank VALUES ('ABC待ち', 'えーびーしーまち', 1);",
+        )
+        .unwrap();
         let card = lookup(&conn, '待').unwrap().unwrap();
+        let table = "Vocabulary by JPDB rank (10 of 11):
+   1. ABC待ち【えーびーしーまち】  rank       1 — abc wait
+   2. 待00【x】                    rank       1
+   3. 待01【x】                    rank      22
+   4. 待つ【まつ】                 rank     102 — to wait
+   5. 待02【x】                    rank     333
+   6. 期待【きたい】               rank     428 — expectation
+   7. 待03【x】                    rank   4,444
+   8. 招待【しょうたい】           rank   4,712
+   9. 待遇【たいぐう】             rank   7,805 — treatment
+  10. 待04【x】                    rank 123,456";
+        assert!(card.ends_with(table), "{card}");
+        let rows: Vec<&str> = table.lines().skip(1).collect();
+        let col = |r: &str, pat: &str| r[..r.find(pat).unwrap()].width();
         assert!(
-            card.contains("(10 of 19):\n  1. 待00【x】 rank 1\n"),
+            rows.iter()
+                .all(|r| col(r, " rank ") == col(rows[0], " rank ")),
             "{card}"
         );
-        assert!(card.contains("\n  10. 待09【x】 rank 1"), "{card}");
-        assert!(!card.contains("待10"), "{card}");
+        let glossed: Vec<_> = rows.iter().filter(|r| r.contains(" — ")).collect();
+        assert!(
+            glossed.iter().all(|r| col(r, " — ") == col(rows[0], " — ")),
+            "{card}"
+        );
     }
 
     // Shapes from the real file: 少 direct; 京 under an unlabeled group; 原 under a
@@ -1024,7 +1080,7 @@ Vocabulary by JPDB rank (4 of 4):
             "DELETE FROM jpdb_rank;
              INSERT INTO jpdb_rank VALUES ('待つ', 'まつ', 100), ('待て', 'まて', 100),
                ('期待', 'きたい', 300), ('招待', 'しょうたい', 300), ('待ち人', 'まちびと', 3545),
-               ('待合', 'まちあい', 1000000), ('待待', 'まま', 500);",
+               ('待合', 'まちあい', 1000000), ('待待', 'まま', 500), ('待って', 'まって', 1200);",
         )
         .unwrap();
         let rows = json!([
@@ -1040,6 +1096,8 @@ Vocabulary by JPDB rank (4 of 4):
             // Unaligned glyph (no rt) and an unranked pair: skipped.
             {"text": "待合", "reading": "まちあい", "furigana": [{"ruby": "待"}, {"ruby": "合", "rt": "あい"}]},
             {"text": "待機", "reading": "たいき", "furigana": [{"ruby": "待", "rt": "たい"}, {"ruby": "機", "rt": "き"}]},
+            // Single-digit share, to check percent right-alignment.
+            {"text": "待って", "reading": "まって", "furigana": [{"ruby": "待", "rt": "まっ"}, {"ruby": "って"}]},
             // Same glyph twice with the same kana in one pair: one vote.
             {"text": "待待", "reading": "まま", "furigana": [{"ruby": "待", "rt": "ま"}, {"ruby": "待", "rt": "ま"}]}
         ]);
@@ -1058,15 +1116,22 @@ Vocabulary by JPDB rank (4 of 4):
         assert_eq!(none, 0);
         let mut s = String::new();
         format_reading_mix(&conn, "待", &mut s).unwrap();
-        // ま = 2/200 + 1/600, たい = 1/400, まち = 1/3645 (raw ≈1.9%).
-        let (ma, tai, machi) = (2.0 / 200.0 + 1.0 / 600.0, 1.0 / 400.0, 1.0 / 3645.0);
-        let total = ma + tai + machi;
-        assert!(machi / total < MAJOR_SHARE && (machi / total * 100.0).round() == 2.0);
-        let want = format!(
-            "\n    ~{:.0}% ま  e.g. 待つ【まつ】\n    ~{:.0}% たい  e.g. 期待【きたい】\n    Rare: まち",
-            ma / total * 100.0,
-            tai / total * 100.0
+        // ま = 2/200 + 1/600, たい = 1/400, まっ = 1/1300, まち = 1/3645 (raw ≈1.8%).
+        let (ma, tai, mat, machi) = (
+            2.0 / 200.0 + 1.0 / 600.0,
+            1.0 / 400.0,
+            1.0 / 1300.0,
+            1.0 / 3645.0,
         );
+        let total = ma + tai + mat + machi;
+        assert!(machi / total < MAJOR_SHARE && (machi / total * 100.0).round() == 2.0);
+        let shares = [ma, tai, mat].map(|x| (x / total * 100.0).round());
+        assert_eq!(shares, [77.0, 16.0, 5.0]);
+        let want = "
+    ~77% ま    e.g. 待つ【まつ】
+    ~16% たい  e.g. 期待【きたい】
+     ~5% まっ  e.g. 待って【まって】
+    Rare: まち";
         assert!(s.ends_with(&want), "{s}\nwant {want}");
         let mut s = String::new();
         format_reading_mix(&conn, "寺", &mut s).unwrap();

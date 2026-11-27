@@ -485,11 +485,27 @@ pub fn lookup(conn: &Connection, query: &str, reading: Option<&str>) -> Result<V
     Ok(out)
 }
 
+/// Display form of a rank or count: ASCII comma thousands groups (`61812` → `61,812`).
+pub fn group_digits(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    if n < 0 {
+        out.push('-');
+    }
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// One shortlist line: `N. spelling【reading】 rank R — first gloss`.
 pub fn format_choice(n: usize, e: &Entry) -> String {
     let mut s = format!("{n}. {}【{}】", e.spelling, e.reading);
     match e.jpdb_rank {
-        Some(rank) => s.push_str(&format!(" rank {rank}")),
+        Some(rank) => s.push_str(&format!(" rank {}", group_digits(rank))),
         None => s.push_str(" unranked"),
     }
     if let Some(g) = e.senses.iter().flat_map(|x| x.glosses.first()).next() {
@@ -501,7 +517,7 @@ pub fn format_choice(n: usize, e: &Entry) -> String {
 pub fn format_entry(e: &Entry) -> String {
     let mut s = format!("{}【{}】 JMdict {}", e.spelling, e.reading, e.seq);
     if let Some(rank) = e.jpdb_rank {
-        s.push_str(&format!("  JPDB rank {rank}"));
+        s.push_str(&format!("  JPDB rank {}", group_digits(rank)));
     }
     if let Some(ruby) = &e.ruby {
         s.push_str(&format!("  ruby {ruby}"));
@@ -618,7 +634,7 @@ pub fn vocabulary(conn: &Connection, spelling: &str, reading: &str) -> Result<Ve
 pub fn format_vocab(v: &Vocab) -> String {
     let mut s = format!("  {}【{}】", v.spelling, v.reading);
     match v.jpdb_rank {
-        Some(rank) => s.push_str(&format!(" rank {rank}")),
+        Some(rank) => s.push_str(&format!(" rank {}", group_digits(rank))),
         None => s.push_str(" unranked"),
     }
     if let Some(g) = &v.gloss {
@@ -631,6 +647,12 @@ pub fn format_vocab(v: &Vocab) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn digit_groups() {
+        let got: Vec<_> = [0, 7, 999, 1000, 61812, 123456, 1234567, -4712].map(group_digits).into();
+        assert_eq!(got, ["0", "7", "999", "1,000", "61,812", "123,456", "1,234,567", "-4,712"]);
+    }
 
     #[test]
     fn glosses_skip_notes_and_references() {

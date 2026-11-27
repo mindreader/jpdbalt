@@ -92,7 +92,7 @@ pub struct Hit {
 
 /// Shortlist line like [`crate::format_choice`], but showing the matched gloss.
 pub fn format_choice(n: usize, e: &Entry, gloss: &str) -> String {
-    let rank = e.jpdb_rank.map_or("unranked".to_string(), |r| format!("rank {r}"));
+    let rank = e.jpdb_rank.map_or("unranked".to_string(), |r| format!("rank {}", crate::group_digits(r)));
     format!("{n}. {}【{}】 {rank} — {gloss}", e.spelling, e.reading)
 }
 
