@@ -1,0 +1,376 @@
+//! Shared lookup flow for the CLI and the HTTP API: mode routing, validation,
+//! word-first fallbacks, shortlist grouping and `pick`, with typed results and a
+//! JSON rendering. The CLI prints the same results as text.
+
+use crate::inflected::Via;
+use crate::kanji::{Host, KanjiCard};
+use crate::shares::{GroupWord, Share};
+use crate::shortlist::Group;
+use crate::Entry;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::fmt;
+
+#[derive(Debug)]
+pub enum Error {
+    /// Invalid input, flag combination or pick.
+    BadRequest(String),
+    /// Nothing matched.
+    NotFound(String),
+    Internal(anyhow::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::BadRequest(m) | Error::NotFound(m) => f.write_str(m),
+            Error::Internal(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<anyhow::Error> for Error {
+    fn from(e: anyhow::Error) -> Self {
+        Error::Internal(e)
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Error::Internal(e.into())
+    }
+}
+
+/// Phrase used by flag-combination errors (the CLI appends its usage text to these).
+pub const FLAG_MISUSE: &str = "does not take";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Auto,
+    Meaning,
+    Kanji,
+    Vocabulary,
+    UsedInKanji,
+}
+
+impl Mode {
+    pub fn parse(s: &str) -> Result<Mode, Error> {
+        Ok(match s {
+            "auto" => Mode::Auto,
+            "meaning" => Mode::Meaning,
+            "kanji" => Mode::Kanji,
+            "vocabulary" => Mode::Vocabulary,
+            "used-in-kanji" => Mode::UsedInKanji,
+            _ => return Err(Error::BadRequest(format!("unknown mode {s:?}"))),
+        })
+    }
+}
+
+/// Matching forms in lookup order with grouping. `vias` is set for word lookups,
+/// `matched` (winning English gloss per entry) for meaning lookups.
+#[derive(Debug, Clone)]
+pub struct Matches {
+    pub entries: Vec<Entry>,
+    pub vias: Option<Vec<Option<Via>>>,
+    pub matched: Option<Vec<String>>,
+    pub groups: Vec<Group>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EntryView {
+    pub entry: Entry,
+    /// How the query reached this form (word lookups only).
+    pub via: Option<Via>,
+    pub shares: Vec<Share>,
+    pub vocabulary: Option<Vec<GroupWord>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    Shortlist(Matches),
+    Entry(Box<EntryView>),
+    Kanji(Box<KanjiCard>),
+    UsedInKanji { ch: char, hosts: Vec<Host> },
+}
+
+fn single_char(s: &str) -> Option<char> {
+    let mut it = s.chars();
+    it.next().filter(|_| it.next().is_none())
+}
+
+/// Kana (either script) or romaji → hiragana; anything else is rejected.
+fn kana_reading(s: &str) -> Result<String, Error> {
+    use wana_kana::{ConvertJapanese, IsJapaneseStr};
+    let n = crate::normalize_query(s);
+    if !n.is_empty() && n.as_str().is_kana() {
+        Ok(n.as_str().to_hiragana())
+    } else {
+        Err(Error::BadRequest(format!("--kanji-reading needs kana or romaji, got {s:?}")))
+    }
+}
+
+/// The routing every caller shares. `reading` is the exact dictionary-reading filter
+/// for word modes; `kanji_reading` (kana or romaji) filters kanji-card vocabulary by
+/// the character's aligned reading and is valid only in kanji mode.
+pub fn lookup(
+    conn: &Connection,
+    q: &str,
+    mode: Mode,
+    reading: Option<&str>,
+    pick: Option<usize>,
+    kanji_reading: Option<&str>,
+) -> Result<Outcome, Error> {
+    if pick == Some(0) {
+        return Err(Error::BadRequest("--pick needs a positive number".into()));
+    }
+    if kanji_reading.is_some() && mode != Mode::Kanji {
+        return Err(Error::BadRequest(format!("--kanji-reading needs --kanji; this mode {FLAG_MISUSE} it")));
+    }
+    match mode {
+        Mode::UsedInKanji => {
+            if reading.is_some() || pick.is_some() {
+                return Err(Error::BadRequest(format!("--used-in-kanji {FLAG_MISUSE} --reading or --pick")));
+            }
+            let Some(ch) = single_char(q) else {
+                return Err(Error::BadRequest(format!("--used-in-kanji needs a single character, got {q:?}")));
+            };
+            let hosts = crate::kanji::used_in(conn, ch)?;
+            if hosts.is_empty() {
+                return Err(Error::NotFound(format!("no KanjiVG glyph has {ch} as a labeled component")));
+            }
+            Ok(Outcome::UsedInKanji { ch, hosts })
+        }
+        Mode::Kanji => {
+            if reading.is_some() || pick.is_some() {
+                return Err(Error::BadRequest(format!("--kanji {FLAG_MISUSE} --reading or --pick")));
+            }
+            let Some(ch) = single_char(q) else {
+                return Err(Error::BadRequest(format!("--kanji needs a single character, got {q:?}")));
+            };
+            let kr = kanji_reading.map(kana_reading).transpose()?;
+            match crate::kanji::card(conn, ch, kr.as_deref())? {
+                Some(card) => Ok(Outcome::Kanji(Box::new(card))),
+                None => Err(Error::NotFound(format!("no kanji card for {ch}"))),
+            }
+        }
+        Mode::Auto | Mode::Meaning | Mode::Vocabulary => word_lookup(conn, q, mode, reading, pick),
+    }
+}
+
+fn by_meaning(conn: &Connection, q: &str, reading: Option<&str>) -> Result<Matches, Error> {
+    let hits = crate::meaning::search(conn, q, reading)?;
+    let (entries, glosses): (Vec<_>, Vec<_>) = hits.into_iter().map(|h| (h.entry, h.gloss)).unzip();
+    Ok(Matches { entries, vias: None, matched: Some(glosses), groups: Vec::new() })
+}
+
+/// Word-first: exact spelling/reading (romaji converted) plus POS-checked
+/// deinflections; only when neither matches, a lone Han character falls back to its
+/// kanji card, then the query is tried as English meanings. Vocabulary mode never
+/// falls back.
+fn word_lookup(conn: &Connection, q: &str, mode: Mode, reading: Option<&str>, pick: Option<usize>) -> Result<Outcome, Error> {
+    let mut m = if mode == Mode::Meaning {
+        by_meaning(conn, q, reading)?
+    } else {
+        let found = crate::inflected::lookup_inflected(conn, &crate::normalize_query(q), reading)?;
+        let (entries, vias): (Vec<_>, Vec<_>) = found.into_iter().map(|f| (f.entry, f.via)).unzip();
+        let mut m = Matches { entries, vias: Some(vias), matched: None, groups: Vec::new() };
+        if m.entries.is_empty() && mode == Mode::Auto {
+            if let Some(ch) = single_char(q).filter(|&c| crate::kanji::is_han(c) && reading.is_none() && pick.is_none()) {
+                if let Some(card) = crate::kanji::card(conn, ch, None)? {
+                    return Ok(Outcome::Kanji(Box::new(card)));
+                }
+            }
+            m = by_meaning(conn, q, reading)?;
+        }
+        m
+    };
+    if m.entries.is_empty() {
+        return Err(Error::NotFound(format!("no exact entry for {q}")));
+    }
+    // Shortlist and pick both count groups (JMdict sequence + reading).
+    m.groups = crate::shortlist::group(&m.entries);
+    let index = match (pick, m.groups.len()) {
+        (Some(n), len) if n > len => {
+            return Err(Error::BadRequest(format!("--pick {n} is out of range; {q} has {len} matches")))
+        }
+        (Some(n), _) => m.groups[n - 1].primary,
+        (None, 1) => m.groups[0].primary,
+        (None, _) => return Ok(Outcome::Shortlist(m)),
+    };
+    let via = m.vias.as_mut().and_then(|v| v[index].take());
+    let entry = m.entries.swap_remove(index);
+    Ok(Outcome::Entry(Box::new(view(conn, entry, via, mode == Mode::Vocabulary)?)))
+}
+
+fn view(conn: &Connection, entry: Entry, via: Option<Via>, vocabulary: bool) -> Result<EntryView, Error> {
+    let shares = crate::shares::spelling_shares(conn, entry.seq, &entry.reading)?;
+    let vocabulary = if vocabulary { Some(crate::vocabulary(conn, &entry.spelling, &entry.reading)?) } else { None };
+    Ok(EntryView { entry, via, shares, vocabulary })
+}
+
+/// Exact form by its stable ID tuple; no normalization, no inflection.
+pub fn entry(conn: &Connection, seq: i64, spelling: &str, reading: &str, vocabulary: bool) -> Result<EntryView, Error> {
+    let found = crate::lookup(conn, spelling, Some(reading))?
+        .into_iter()
+        .find(|e| e.seq == seq && e.spelling == spelling && e.reading == reading);
+    match found {
+        Some(e) => view(conn, e, None, vocabulary),
+        None => Err(Error::NotFound(format!("no entry {seq} {spelling}【{reading}】"))),
+    }
+}
+
+// ---- JSON ----
+
+fn id(seq: i64, spelling: &str, reading: &str) -> Value {
+    json!({"seq": seq, "spelling": spelling, "reading": reading})
+}
+
+fn via_json(v: &Option<Via>) -> Value {
+    match v {
+        Some(v) => json!({"base": v.base, "labels": v.labels}),
+        None => Value::Null,
+    }
+}
+
+fn shortlist_json(m: &Matches) -> Value {
+    let glosses = crate::shortlist::row_glosses(&m.entries, &m.groups, m.matched.as_deref());
+    let groups: Vec<Value> = m
+        .groups
+        .iter()
+        .zip(glosses)
+        .enumerate()
+        .map(|(i, (g, gloss))| {
+            let e = &m.entries[g.primary];
+            let alternates: Vec<Value> = g
+                .alternates
+                .iter()
+                .map(|&a| {
+                    let x = &m.entries[a];
+                    json!({"id": id(x.seq, &x.spelling, &x.reading), "rank": x.jpdb_rank})
+                })
+                .collect();
+            json!({
+                "pick": i + 1,
+                "id": id(e.seq, &e.spelling, &e.reading),
+                "rank": e.jpdb_rank,
+                "gloss": gloss,
+                "inflection": m.vias.as_ref().map_or(Value::Null, |v| via_json(&v[g.primary])),
+                "alternates": alternates,
+            })
+        })
+        .collect();
+    json!({
+        "kind": "shortlist",
+        "matched_by": if m.matched.is_some() { "meaning" } else { "word" },
+        "groups": groups,
+    })
+}
+
+fn vocab_json(w: &GroupWord) -> Value {
+    json!({"id": id(w.seq, &w.spelling, &w.reading), "word_rank": w.word_rank, "gloss": w.gloss})
+}
+
+fn entry_view_json(conn: &Connection, v: &EntryView) -> Result<Value, Error> {
+    let e = &v.entry;
+    let mut has_form = conn.prepare_cached("SELECT 1 FROM form WHERE seq = ?1 AND spelling = ?2 AND reading = ?3")?;
+    let mut shares = Vec::new();
+    for s in &v.shares {
+        let exists = has_form.query_row(params![e.seq, s.spelling, e.reading], |_| Ok(())).optional()?.is_some();
+        shares.push(json!({
+            "id": if exists { id(e.seq, &s.spelling, &e.reading) } else { Value::Null },
+            "spelling": s.spelling,
+            "rank": s.rank,
+            "percent": s.percent,
+            "kana_evidence": s.kana_evidence,
+        }));
+    }
+    let senses: Vec<Value> = e
+        .senses
+        .iter()
+        .map(|s| json!({"no": s.no, "tags": s.tags.split_whitespace().collect::<Vec<_>>(), "glosses": s.glosses}))
+        .collect();
+    Ok(json!({
+        "kind": "entry",
+        "id": id(e.seq, &e.spelling, &e.reading),
+        "rank": e.jpdb_rank,
+        "ruby": e.ruby,
+        "senses": senses,
+        "inflection": via_json(&v.via),
+        "spelling_shares": shares,
+        "vocabulary": v.vocabulary.as_ref().map(|w| w.iter().map(vocab_json).collect::<Vec<_>>()),
+    }))
+}
+
+fn kanji_json(c: &KanjiCard) -> Value {
+    let kd = c.kanjidic.as_ref();
+    let split = |s: Option<&String>| s.map_or(Vec::new(), |s| s.split_whitespace().map(str::to_string).collect::<Vec<_>>());
+    let major: Vec<Value> = c
+        .reading_mix
+        .iter()
+        .filter(|r| r.is_major())
+        .map(|r| {
+            json!({"kana": r.kana, "share": r.share,
+                   "example": {"spelling": r.example_spelling, "reading": r.example_reading}})
+        })
+        .collect();
+    let rare: Vec<&str> = c.reading_mix.iter().filter(|r| !r.is_major()).map(|r| r.kana.as_str()).collect();
+    json!({
+        "kind": "kanji",
+        "character": c.ch.to_string(),
+        "codepoint": format!("U+{:04X}", c.ch as u32),
+        "in_kanjidic": kd.is_some(),
+        "keyword": c.keyword,
+        "onyomi": split(kd.map(|k| &k.onyomi)),
+        "kunyomi": split(kd.map(|k| &k.kunyomi)),
+        "meanings": kd.map_or(Vec::new(), |k| k.meanings.clone()),
+        "strokes": kd.and_then(|k| k.strokes),
+        "grade": kd.and_then(|k| k.grade),
+        "jlpt": kd.and_then(|k| k.jlpt),
+        "newspaper_rank": kd.and_then(|k| k.freq),
+        "tags": split(kd.map(|k| &k.tags)),
+        "estimated_frequency": c.study_rank.map(|r| json!({"band": crate::kanji::study_band(r), "rank": r})),
+        "reading_mix": {"major": major, "rare": rare},
+        "components": c.components.iter().map(|x| json!({"element": x.element, "meaning": x.meaning})).collect::<Vec<_>>(),
+        "kanji_reading": c.kanji_reading,
+        "vocabulary": c.shown_vocabulary().iter().map(vocab_json).collect::<Vec<_>>(),
+        "vocabulary_total": c.vocabulary.len(),
+    })
+}
+
+fn used_in_json(ch: char, hosts: &[Host]) -> Value {
+    json!({
+        "kind": "used_in_kanji",
+        "character": ch.to_string(),
+        "hosts": hosts.iter().map(|h| json!({
+            "character": h.ch, "direct": h.direct, "meaning": h.meaning, "newspaper_rank": h.freq,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+pub fn outcome_json(conn: &Connection, o: &Outcome) -> Result<Value, Error> {
+    Ok(match o {
+        Outcome::Shortlist(m) => shortlist_json(m),
+        Outcome::Entry(v) => entry_view_json(conn, v)?,
+        Outcome::Kanji(c) => kanji_json(c),
+        Outcome::UsedInKanji { ch, hosts } => used_in_json(*ch, hosts),
+    })
+}
+
+pub fn lookup_json(
+    conn: &Connection,
+    q: &str,
+    mode: &str,
+    reading: Option<&str>,
+    pick: Option<usize>,
+    kanji_reading: Option<&str>,
+) -> Result<Value, Error> {
+    let o = lookup(conn, q, Mode::parse(mode)?, reading, pick, kanji_reading)?;
+    outcome_json(conn, &o)
+}
+
+pub fn entry_json(conn: &Connection, seq: i64, spelling: &str, reading: &str, vocabulary: bool) -> Result<Value, Error> {
+    let v = entry(conn, seq, spelling, reading, vocabulary)?;
+    entry_view_json(conn, &v)
+}

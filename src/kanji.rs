@@ -213,7 +213,8 @@ pub fn import_reading_mix(conn: &Connection, rows: &Value) -> Result<u64> {
     Ok(acc.len() as u64)
 }
 
-fn format_reading_mix(conn: &Connection, ch: &str, s: &mut String) -> Result<()> {
+/// Weighted aligned-reading evidence for `ch`, highest score first (ties by kana).
+fn reading_mix(conn: &Connection, ch: &str) -> Result<Vec<ReadingShare>> {
     let rows = conn
         .prepare_cached(
             "SELECT kana, score, best_spelling, best_reading FROM kanji_reading
@@ -228,20 +229,31 @@ fn format_reading_mix(conn: &Connection, ch: &str, s: &mut String) -> Result<()>
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    s.push_str("\n  Reading mix (estimate: JPDB-rank-weighted furigana-aligned dictionary words, not character usage):");
-    if rows.is_empty() {
-        s.push_str(" Unknown — no ranked word aligns a reading to it");
-        return Ok(());
-    }
     let total: f64 = rows.iter().map(|r| r.1).sum();
+    Ok(rows
+        .into_iter()
+        .map(|(kana, score, example_spelling, example_reading)| ReadingShare {
+            kana,
+            share: score / total,
+            example_spelling,
+            example_reading,
+        })
+        .collect())
+}
+
+fn format_reading_mix(mix: &[ReadingShare], s: &mut String) {
+    s.push_str("\n  Reading mix (estimate: JPDB-rank-weighted furigana-aligned dictionary words, not character usage):");
+    if mix.is_empty() {
+        s.push_str(" Unknown — no ranked word aligns a reading to it");
+        return;
+    }
     let mut rare = Vec::new();
     let mut major = Vec::new();
-    for (kana, score, sp, rd) in &rows {
-        let share = score / total;
-        if share >= MAJOR_SHARE {
-            major.push((format!("~{:.0}%", share * 100.0), kana.as_str(), sp, rd));
+    for r in mix {
+        if r.is_major() {
+            major.push((format!("~{:.0}%", r.share * 100.0), r.kana.as_str(), &r.example_spelling, &r.example_reading));
         } else {
-            rare.push(kana.as_str());
+            rare.push(r.kana.as_str());
         }
     }
     // Percent right-aligned, reading padded by display width, like the vocabulary table.
@@ -249,20 +261,20 @@ fn format_reading_mix(conn: &Connection, ch: &str, s: &mut String) -> Result<()>
     let kana_w = major.iter().map(|m| m.1.width()).max().unwrap_or(0);
     for (pct, kana, sp, rd) in major {
         let pad = " ".repeat(kana_w - kana.width());
-        write!(s, "\n    {pct:>pct_w$} {kana}{pad}  e.g. {sp}【{rd}】")?;
+        let _ = write!(s, "\n    {pct:>pct_w$} {kana}{pad}  e.g. {sp}【{rd}】");
     }
     if !rare.is_empty() {
-        write!(s, "\n    Rare: {}", rare.join("・"))?;
+        let _ = write!(s, "\n    Rare: {}", rare.join("・"));
     }
-    Ok(())
 }
 
 /// JMdict forms whose spelling contains `?1`, with their attributable spelling rank;
 /// `shares::collapse` turns them into one row per (sequence, reading).
 const VOCAB_SQL: &str = "
-SELECT f.id, f.seq, f.spelling, f.reading, k.rank
+SELECT f.id, f.seq, f.spelling, f.reading, k.rank, r.ruby
 FROM form f
 LEFT JOIN spelling_rank k ON k.seq = f.seq AND k.reading = f.reading AND k.spelling = f.spelling
+LEFT JOIN furigana r ON r.spelling = f.spelling AND r.reading = f.reading
 WHERE instr(f.spelling, ?1) > 0";
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -517,8 +529,81 @@ fn first_meaning(meanings: &str) -> Result<Option<String>> {
         .next())
 }
 
+/// KANJIDIC fields for one character, as stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KanjiDic {
+    /// Space-separated, as in KANJIDIC.
+    pub onyomi: String,
+    pub kunyomi: String,
+    pub tags: String,
+    pub meanings: Vec<String>,
+    pub strokes: Option<i64>,
+    pub grade: Option<i64>,
+    pub jlpt: Option<i64>,
+    /// KANJIDIC newspaper rank.
+    pub freq: Option<i64>,
+}
+
+/// One aligned reading of the character in the reading-mix estimate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadingShare {
+    pub kana: String,
+    /// Fraction of the character's weighted evidence (0..=1).
+    pub share: f64,
+    /// Best-ranked word giving this reading.
+    pub example_spelling: String,
+    pub example_reading: String,
+}
+
+impl ReadingShare {
+    /// Shown with a percentage (else listed as Rare).
+    pub fn is_major(&self) -> bool {
+        self.share >= MAJOR_SHARE
+    }
+}
+
+/// A labeled immediate KanjiVG component with its own first KANJIDIC meaning.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Component {
+    pub element: String,
+    pub meaning: Option<String>,
+}
+
+/// Structured kanji card; [`format_card`] renders the CLI text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KanjiCard {
+    pub ch: char,
+    pub kanjidic: Option<KanjiDic>,
+    /// Provisional keyword: first KANJIDIC meaning.
+    pub keyword: Option<String>,
+    /// Study-frequency score rank (`study_band` gives the label).
+    pub study_rank: Option<i64>,
+    pub reading_mix: Vec<ReadingShare>,
+    pub components: Vec<Component>,
+    /// Hiragana reading the vocabulary was filtered by, if any.
+    pub kanji_reading: Option<String>,
+    /// All matching vocabulary groups, by estimated word rank.
+    pub vocabulary: Vec<crate::shares::GroupWord>,
+}
+
+impl KanjiCard {
+    /// Rows the card shows: everything when filtered by reading, else the first
+    /// [`VOCAB_LIMIT`].
+    pub fn shown_vocabulary(&self) -> &[crate::shares::GroupWord] {
+        let n = if self.kanji_reading.is_some() { self.vocabulary.len() } else { self.vocabulary.len().min(VOCAB_LIMIT as usize) };
+        &self.vocabulary[..n]
+    }
+}
+
 /// Formats the kanji card for `ch`, or None when neither KANJIDIC nor KanjiVG has it.
 pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
+    Ok(card(conn, ch, None)?.map(|c| format_card(&c)))
+}
+
+/// The card for `ch`. With `kanji_reading` (hiragana), vocabulary keeps only words
+/// where some single-character ruby span of `ch` reads exactly that, with ruby that
+/// reproduces spelling and reading; grouped spans and missing ruby never match.
+pub fn card(conn: &Connection, ch: char, kanji_reading: Option<&str>) -> Result<Option<KanjiCard>> {
     let key = ch.to_string();
     let kd = conn
         .query_row(
@@ -555,116 +640,126 @@ pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
     if kd.is_none() && groups.is_empty() {
         return Ok(None);
     }
-
-    let mut s = format!("{ch}  U+{:04X}", ch as u32);
-    match &kd {
-        Some((on, kun, tags, meanings, strokes, grade, jlpt, freq)) => {
-            if let Some(k) = first_meaning(meanings)? {
-                write!(s, "\n  Keyword (provisional): {k}")?;
+    let (kanjidic, keyword) = match kd {
+        Some((onyomi, kunyomi, tags, meanings, strokes, grade, jlpt, freq)) => {
+            let keyword = first_meaning(&meanings)?;
+            let meanings: Vec<String> = serde_json::from_str(&meanings)?;
+            (Some(KanjiDic { onyomi, kunyomi, tags, meanings, strokes, grade, jlpt, freq }), keyword)
+        }
+        None => (None, None),
+    };
+    let study_rank = conn
+        .query_row("SELECT score_rank FROM kanji_freq WHERE ch = ?1", [&key], |r| r.get::<_, i64>(0))
+        .optional()?;
+    // Only literal immediate children of the root; nested groups and children of
+    // unlabeled immediate groups are deliberately not shown (see --used-in-kanji).
+    let mut components = Vec::new();
+    for g in groups.iter().filter(|g| g.depth == 1) {
+        let Some(element) = g.element.clone() else { continue };
+        let meaning = g.meanings.as_deref().map(first_meaning).transpose()?.flatten();
+        components.push(Component { element, meaning });
+    }
+    let mut stmt = conn.prepare_cached(VOCAB_SQL)?;
+    let mut cands = Vec::new();
+    let mut rows = stmt.query([&key])?;
+    while let Some(r) = rows.next()? {
+        let (spelling, reading, ruby): (String, String, Option<String>) = (r.get(2)?, r.get(3)?, r.get(5)?);
+        if let Some(kana) = kanji_reading {
+            if !crate::contains_aligned(&spelling, &reading, ruby.as_deref(), &key, kana) {
+                continue;
             }
-            let meanings: Vec<String> = serde_json::from_str(meanings)?;
-            let dash = |v: &str| {
-                if v.is_empty() {
-                    "-".to_string()
-                } else {
-                    v.to_string()
-                }
-            };
-            write!(
+        }
+        cands.push(crate::shares::Candidate {
+            form_id: r.get(0)?,
+            seq: r.get(1)?,
+            spelling,
+            reading,
+            spelling_rank: r.get(4)?,
+        });
+    }
+    let vocabulary = crate::shares::collapse(conn, cands)?;
+    Ok(Some(KanjiCard {
+        ch,
+        kanjidic,
+        keyword,
+        study_rank,
+        reading_mix: reading_mix(conn, &key)?,
+        components,
+        kanji_reading: kanji_reading.map(str::to_string),
+        vocabulary,
+    }))
+}
+
+pub fn format_card(c: &KanjiCard) -> String {
+    let mut s = format!("{}  U+{:04X}", c.ch, c.ch as u32);
+    match &c.kanjidic {
+        Some(kd) => {
+            if let Some(k) = &c.keyword {
+                let _ = write!(s, "\n  Keyword (provisional): {k}");
+            }
+            let dash = |v: &str| if v.is_empty() { "-".to_string() } else { v.to_string() };
+            let _ = write!(
                 s,
                 "\n  On:  {}\n  Kun: {}\n  Meanings: {}",
-                dash(on),
-                dash(kun),
-                dash(&meanings.join("; "))
-            )?;
+                dash(&kd.onyomi),
+                dash(&kd.kunyomi),
+                dash(&kd.meanings.join("; "))
+            );
             let mut facts = Vec::new();
-            if let Some(v) = strokes {
+            if let Some(v) = kd.strokes {
                 facts.push(format!("strokes {v}"));
             }
-            if let Some(v) = grade {
+            if let Some(v) = kd.grade {
                 facts.push(format!("grade {v}"));
             }
-            if let Some(v) = jlpt {
+            if let Some(v) = kd.jlpt {
                 facts.push(format!("old JLPT N{v}"));
             }
-            match freq {
-                Some(v) => facts.push(format!(
-                    "KANJIDIC newspaper rank {}",
-                    crate::group_digits(*v)
-                )),
+            match kd.freq {
+                Some(v) => facts.push(format!("KANJIDIC newspaper rank {}", crate::group_digits(v))),
                 None => facts.push("no KANJIDIC newspaper rank".into()),
             }
-            if !tags.is_empty() {
-                facts.push(tags.clone());
+            if !kd.tags.is_empty() {
+                facts.push(kd.tags.clone());
             }
-            write!(s, "\n  {}", facts.join(" · "))?;
+            let _ = write!(s, "\n  {}", facts.join(" · "));
         }
         None => s.push_str("\n  (not in KANJIDIC)"),
     }
     // Method and caveats live in the README; the card keeps only band and rank.
-    let study = conn
-        .query_row(
-            "SELECT score_rank FROM kanji_freq WHERE ch = ?1",
-            [&key],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?;
-    match study {
-        Some(rank) => write!(
-            s,
-            "\n  Estimated frequency: {} (#{})",
-            study_band(rank),
-            crate::group_digits(rank)
-        )?,
+    match c.study_rank {
+        Some(rank) => {
+            let _ = write!(s, "\n  Estimated frequency: {} (#{})", study_band(rank), crate::group_digits(rank));
+        }
         None => s.push_str("\n  Estimated frequency: unknown"),
     }
-    format_reading_mix(conn, &key, &mut s)?;
+    format_reading_mix(&c.reading_mix, &mut s);
 
     s.push_str("\nComponents (KanjiVG):");
-    // Only literal immediate children of the root; nested groups and children of
-    // unlabeled immediate groups are deliberately not shown (see --used-in-kanji).
-    let direct: Vec<(&Group, &String)> = groups
-        .iter()
-        .filter(|g| g.depth == 1)
-        .filter_map(|g| Some((g, g.element.as_ref()?)))
-        .collect();
-    if direct.is_empty() {
+    if c.components.is_empty() {
         s.push_str(" none recorded");
-    } else {
-        for (g, el) in direct {
-            write!(s, "\n  {el}")?;
-            if let Some(m) = g
-                .meanings
-                .as_deref()
-                .map(first_meaning)
-                .transpose()?
-                .flatten()
-            {
-                write!(s, "  {m}")?;
-            }
+    }
+    for comp in &c.components {
+        let _ = write!(s, "\n  {}", comp.element);
+        if let Some(m) = &comp.meaning {
+            let _ = write!(s, "  {m}");
         }
     }
 
-    let mut stmt = conn.prepare_cached(VOCAB_SQL)?;
-    let cands = stmt
-        .query_map([&key], |r| {
-            Ok(crate::shares::Candidate {
-                form_id: r.get(0)?,
-                seq: r.get(1)?,
-                spelling: r.get(2)?,
-                reading: r.get(3)?,
-                spelling_rank: r.get(4)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let words = crate::shares::collapse(conn, cands)?;
-    let shown = words.len().min(VOCAB_LIMIT as usize);
-    write!(s, "\nVocabulary by estimated word rank ({shown} of {}):", words.len())?;
+    let words = c.shown_vocabulary();
+    let shown = words.len();
+    match &c.kanji_reading {
+        Some(kana) => {
+            let _ = write!(s, "\nVocabulary reading {}【{kana}】 by estimated word rank ({shown} of {}):", c.ch, c.vocabulary.len());
+        }
+        None => {
+            let _ = write!(s, "\nVocabulary by estimated word rank ({shown} of {}):", c.vocabulary.len());
+        }
+    }
     // Columns are padded by terminal display width (CJK cells count 2), so the rank
     // and gloss columns line up on screen.
     let rows: Vec<_> = words
         .iter()
-        .take(shown)
         .map(|w| (format!("{}【{}】", w.spelling, w.reading), w.word_rank.map(crate::group_digits), &w.gloss))
         .collect();
     let n_w = shown.to_string().len();
@@ -681,12 +776,12 @@ pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
             Some(d) => format!("word rank {d:>digits_w$}"),
             None => "no word rank".to_string(),
         };
-        match gloss {
-            Some(g) => write!(s, "\n  {:>n_w$}. {word}{pad}  {rank:<rank_w$} — {g}", i + 1)?,
-            None => write!(s, "\n  {:>n_w$}. {word}{pad}  {rank}", i + 1)?,
-        }
+        let _ = match gloss {
+            Some(g) => write!(s, "\n  {:>n_w$}. {word}{pad}  {rank:<rank_w$} — {g}", i + 1),
+            None => write!(s, "\n  {:>n_w$}. {word}{pad}  {rank}", i + 1),
+        };
     }
-    Ok(Some(s))
+    s
 }
 
 /// Glyphs whose KanjiVG tree has a non-root group with literal `kvg:element = ?1`
@@ -771,6 +866,8 @@ mod tests {
         CREATE TABLE sense (form_id INTEGER NOT NULL, sense_no INTEGER NOT NULL, tags TEXT NOT NULL,
           glosses TEXT NOT NULL, PRIMARY KEY (form_id, sense_no)) WITHOUT ROWID;
         CREATE TABLE jpdb_rank (spelling TEXT NOT NULL, reading TEXT NOT NULL, rank INTEGER NOT NULL,
+          PRIMARY KEY (spelling, reading)) WITHOUT ROWID;
+        CREATE TABLE furigana (spelling TEXT NOT NULL, reading TEXT NOT NULL, ruby TEXT NOT NULL,
           PRIMARY KEY (spelling, reading)) WITHOUT ROWID;
         INSERT INTO form VALUES (1, 1430190, '待つ', 'まつ'), (2, 1220540, '期待', 'きたい'),
           (3, 1, '待遇', 'たいぐう'), (4, 2, '招待', 'しょうたい');
@@ -865,6 +962,29 @@ Vocabulary by estimated word rank (4 of 4):
   3. 招待【しょうたい】  word rank 3
   4. 待遇【たいぐう】    word rank 4 — treatment";
         assert_eq!(card, expected);
+    }
+
+    #[test]
+    fn kanji_reading_filters_by_single_character_ruby() {
+        let conn = fixture_db();
+        // 待つ aligns 待[ま]; 期待 aligns 待[たい]; 待遇 has a grouped span; 招待 no ruby.
+        conn.execute_batch(
+            "INSERT INTO furigana VALUES ('待つ', 'まつ', '待[ま] つ'), ('期待', 'きたい', '期[き] 待[たい]'),
+                                         ('待遇', 'たいぐう', '待遇[たいぐう]'), ('待合', 'まちあい', '待[まち] 合[あい]'),
+                                         ('招待', 'しょうたい', '招[しょう] 待[だい]');
+             INSERT INTO form VALUES (5, 3, '待合', 'まちあい');",
+        )
+        .unwrap();
+        let words = |kana: &str| -> Vec<String> {
+            card(&conn, '待', Some(kana)).unwrap().unwrap().vocabulary.into_iter().map(|w| w.spelling).collect()
+        };
+        assert_eq!(words("ま"), ["待つ"]);
+        assert_eq!(words("たい"), ["期待"], "grouped 待遇 and mis-read 招待 (ruby does not round-trip) excluded");
+        assert!(words("たいぐう").is_empty());
+        let c = card(&conn, '待', Some("ま")).unwrap().unwrap();
+        assert!(format_card(&c).ends_with("Vocabulary reading 待【ま】 by estimated word rank (1 of 1):\n  1. 待つ【まつ】  word rank 1 — to wait"), "{}", format_card(&c));
+        // Unfiltered card shows all four ranked words (待合 is unranked, so 5 groups).
+        assert_eq!(card(&conn, '待', None).unwrap().unwrap().vocabulary.len(), 5);
     }
 
     #[test]
@@ -1108,7 +1228,8 @@ Vocabulary by estimated word rank (4 of 4):
         conn.execute_batch(SCHEMA).unwrap();
         conn.execute_batch(
             "CREATE TABLE form (id INTEGER PRIMARY KEY, seq INTEGER, spelling TEXT, reading TEXT);
-             CREATE TABLE sense (form_id INTEGER, sense_no INTEGER, tags TEXT, glosses TEXT);",
+             CREATE TABLE sense (form_id INTEGER, sense_no INTEGER, tags TEXT, glosses TEXT);
+             CREATE TABLE furigana (spelling TEXT, reading TEXT, ruby TEXT);",
         )
         .unwrap();
         conn.execute_batch(crate::shares::SCHEMA).unwrap();
@@ -1169,7 +1290,7 @@ Vocabulary by estimated word rank (4 of 4):
             .unwrap();
         assert_eq!(none, 0);
         let mut s = String::new();
-        format_reading_mix(&conn, "待", &mut s).unwrap();
+        format_reading_mix(&reading_mix(&conn, "待").unwrap(), &mut s);
         // ま = 2/200 + 1/600, たい = 1/400, まっ = 1/1300, まち = 1/3645 (raw ≈1.8%).
         let (ma, tai, mat, machi) = (
             2.0 / 200.0 + 1.0 / 600.0,
@@ -1188,7 +1309,7 @@ Vocabulary by estimated word rank (4 of 4):
     Rare: まち";
         assert!(s.ends_with(&want), "{s}\nwant {want}");
         let mut s = String::new();
-        format_reading_mix(&conn, "寺", &mut s).unwrap();
+        format_reading_mix(&reading_mix(&conn, "寺").unwrap(), &mut s);
         assert!(
             s.ends_with(": Unknown — no ranked word aligns a reading to it"),
             "{s}"

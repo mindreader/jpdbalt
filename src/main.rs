@@ -1,4 +1,5 @@
 use anyhow::{bail, Result};
+use jpdbalt::query::{self, Mode, Outcome};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -6,18 +7,8 @@ use std::time::Instant;
 const USAGE: &str = "usage:
   jpdbalt import --sources DIR --db PATH
   jpdbalt lookup --db PATH [--reading READING] [--pick N] [--vocabulary | --meaning] QUERY
-  jpdbalt lookup --db PATH --kanji CHARACTER
+  jpdbalt lookup --db PATH --kanji CHARACTER [--kanji-reading KANA]
   jpdbalt lookup --db PATH --used-in-kanji CHARACTER";
-
-/// CJK ideograph blocks (unified, extensions, compatibility), for the kanji-card fallback.
-fn is_han(c: char) -> bool {
-    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{323AF}')
-}
-
-fn single_char(s: &str) -> Option<char> {
-    let mut it = s.chars();
-    it.next().filter(|_| it.next().is_none())
-}
 
 fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
     match args.next() {
@@ -30,12 +21,14 @@ fn run() -> Result<ExitCode> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_default();
     let (mut sources, mut db, mut reading, mut word, mut pick) = (None, None, None, None, None);
+    let mut kanji_reading = None;
     let (mut vocabulary, mut meaning, mut kanji, mut used_in) = (false, false, false, false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--sources" => sources = Some(PathBuf::from(take_value(&mut args, &a)?)),
             "--db" => db = Some(PathBuf::from(take_value(&mut args, &a)?)),
             "--reading" => reading = Some(take_value(&mut args, &a)?),
+            "--kanji-reading" => kanji_reading = Some(take_value(&mut args, &a)?),
             "--pick" => match take_value(&mut args, &a)?.parse::<usize>() {
                 Ok(n) if n >= 1 => pick = Some(n),
                 _ => bail!("--pick needs a positive number\n{USAGE}"),
@@ -68,106 +61,61 @@ fn run() -> Result<ExitCode> {
             if [vocabulary, meaning, kanji, used_in].iter().filter(|&&f| f).count() > 1 {
                 bail!("--vocabulary, --meaning, --kanji and --used-in-kanji are mutually exclusive\n{USAGE}");
             }
-            if used_in {
-                if reading.is_some() || pick.is_some() {
-                    bail!("--used-in-kanji does not take --reading or --pick\n{USAGE}");
-                }
-                let Some(ch) = single_char(&word) else {
-                    bail!("--used-in-kanji needs a single character, got {word:?}")
-                };
-                let hosts = jpdbalt::kanji::used_in(&conn, ch)?;
-                if hosts.is_empty() {
-                    eprintln!("no KanjiVG glyph has {ch} as a labeled component");
+            let mode = if used_in {
+                Mode::UsedInKanji
+            } else if kanji {
+                Mode::Kanji
+            } else if meaning {
+                Mode::Meaning
+            } else if vocabulary {
+                Mode::Vocabulary
+            } else {
+                Mode::Auto
+            };
+            let outcome = match query::lookup(&conn, &word, mode, reading.as_deref(), pick, kanji_reading.as_deref()) {
+                Ok(o) => o,
+                Err(query::Error::NotFound(msg)) => {
+                    eprintln!("{msg}");
                     return Ok(ExitCode::from(1));
                 }
-                println!("{}", jpdbalt::kanji::format_used_in(ch, &hosts));
-                return Ok(ExitCode::SUCCESS);
-            }
-            if kanji {
-                if reading.is_some() || pick.is_some() {
-                    bail!("--kanji does not take --reading or --pick\n{USAGE}");
-                }
-                let Some(ch) = single_char(&word) else { bail!("--kanji needs a single character, got {word:?}") };
-                return match jpdbalt::kanji::lookup(&conn, ch)? {
-                    Some(card) => {
-                        println!("{card}");
-                        Ok(ExitCode::SUCCESS)
-                    }
-                    None => {
-                        eprintln!("no kanji card for {ch}");
-                        Ok(ExitCode::from(1))
-                    }
-                };
-            }
-            // Word-first: exact spelling/reading (romaji converted) plus POS-checked
-            // deinflections; only when neither matches fall back to a kanji card for a
-            // lone Han character, then to English meanings. Meaning hits carry the
-            // matched gloss for the shortlist; word hits may carry an inflection label.
-            let mut matched: Option<Vec<String>> = None;
-            let mut via: Option<Vec<Option<jpdbalt::inflected::Via>>> = None;
-            let mut by_meaning = |conn: &rusqlite::Connection| -> Result<Vec<jpdbalt::Entry>> {
-                let hits = jpdbalt::meaning::search(conn, &word, reading.as_deref())?;
-                let (entries, glosses) = hits.into_iter().map(|h| (h.entry, h.gloss)).unzip();
-                matched = Some(glosses);
-                Ok(entries)
+                Err(query::Error::BadRequest(msg)) if msg.contains(query::FLAG_MISUSE) => bail!("{msg}\n{USAGE}"),
+                Err(query::Error::BadRequest(msg)) => bail!("{msg}"),
+                Err(query::Error::Internal(e)) => return Err(e),
             };
-            let entries = if meaning {
-                by_meaning(&conn)?
-            } else {
-                let found =
-                    jpdbalt::inflected::lookup_inflected(&conn, &jpdbalt::normalize_query(&word), reading.as_deref())?;
-                let (mut entries, vias): (Vec<_>, Vec<_>) = found.into_iter().map(|f| (f.entry, f.via)).unzip();
-                via = Some(vias);
-                if entries.is_empty() && !vocabulary {
-                    if let Some(ch) = single_char(&word).filter(|&c| is_han(c) && reading.is_none() && pick.is_none()) {
-                        if let Some(card) = jpdbalt::kanji::lookup(&conn, ch)? {
-                            println!("{card}");
-                            return Ok(ExitCode::SUCCESS);
-                        }
-                    }
-                    via = None;
-                    entries = by_meaning(&conn)?;
-                }
-                entries
-            };
-            if entries.is_empty() {
-                eprintln!("no exact entry for {word}");
-                return Ok(ExitCode::from(1));
-            }
-            // Shortlist and --pick both count groups (JMdict sequence + reading).
-            let groups = jpdbalt::shortlist::group(&entries);
-            let labels: Option<Vec<Option<String>>> =
-                via.as_ref().map(|v| v.iter().map(|x| x.as_ref().map(|x| x.label())).collect());
-            let index = match (pick, groups.len()) {
-                (Some(n), len) if n > len => bail!("--pick {n} is out of range; {word} has {len} matches"),
-                (Some(n), _) => groups[n - 1].primary,
-                (None, 1) => groups[0].primary,
-                (None, _) => {
-                    for line in jpdbalt::shortlist::format(&entries, &groups, matched.as_deref(), labels.as_deref()) {
-                        println!("{line}");
-                    }
-                    return Ok(ExitCode::SUCCESS);
-                }
-            };
-            let selected = &entries[index];
-            if let Some(v) = via.as_ref().and_then(|v| v[index].as_ref()) {
-                println!("{word} ← {} ({})", v.base, v.label());
-            }
-            println!("{}", jpdbalt::format_entry(selected));
-            let shares = jpdbalt::shares::spelling_shares(&conn, selected.seq, &selected.reading)?;
-            if !shares.is_empty() {
-                println!("\n{}", jpdbalt::shares::format_shares(&shares));
-            }
-            if vocabulary {
-                let vocab = jpdbalt::vocabulary(&conn, &selected.spelling, &selected.reading)?;
-                println!("\nVocabulary containing {}【{}】: {}", selected.spelling, selected.reading, vocab.len());
-                for v in &vocab {
-                    println!("{}", jpdbalt::format_vocab(v));
-                }
-            }
+            print_outcome(&word, &outcome);
             Ok(ExitCode::SUCCESS)
         }
         _ => bail!("unknown command {cmd:?}\n{USAGE}"),
+    }
+}
+
+fn print_outcome(word: &str, outcome: &Outcome) {
+    match outcome {
+        Outcome::UsedInKanji { ch, hosts } => println!("{}", jpdbalt::kanji::format_used_in(*ch, hosts)),
+        Outcome::Kanji(card) => println!("{}", jpdbalt::kanji::format_card(card)),
+        Outcome::Shortlist(m) => {
+            let labels: Option<Vec<Option<String>>> =
+                m.vias.as_ref().map(|v| v.iter().map(|x| x.as_ref().map(|x| x.label())).collect());
+            for line in jpdbalt::shortlist::format(&m.entries, &m.groups, m.matched.as_deref(), labels.as_deref()) {
+                println!("{line}");
+            }
+        }
+        Outcome::Entry(v) => {
+            let e = &v.entry;
+            if let Some(via) = &v.via {
+                println!("{word} ← {} ({})", via.base, via.label());
+            }
+            println!("{}", jpdbalt::format_entry(e));
+            if !v.shares.is_empty() {
+                println!("\n{}", jpdbalt::shares::format_shares(&v.shares));
+            }
+            if let Some(vocab) = &v.vocabulary {
+                println!("\nVocabulary containing {}【{}】: {}", e.spelling, e.reading, vocab.len());
+                for w in vocab {
+                    println!("{}", jpdbalt::format_vocab(w));
+                }
+            }
+        }
     }
 }
 

@@ -48,6 +48,33 @@ fn shown_gloss<'a>(e: &'a Entry, matched: Option<&'a str>) -> Option<(&'a str, &
     }
 }
 
+/// The gloss text each group row shows: the head's first (or matched) gloss, plus
+/// the next distinct gloss of that sense when the first is short or repeated.
+pub fn row_glosses(entries: &[Entry], groups: &[Group], matched: Option<&[String]>) -> Vec<Option<String>> {
+    let shown: Vec<_> = groups
+        .iter()
+        .map(|g| shown_gloss(&entries[g.primary], matched.map(|m| m[g.primary].as_str())))
+        .collect();
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    for (g, _) in shown.iter().flatten() {
+        *uses.entry(g).or_default() += 1;
+    }
+    shown
+        .iter()
+        .map(|gloss| {
+            gloss.map(|(first, sense)| {
+                let mut t = first.to_string();
+                if first.chars().count() <= SHORT_GLOSS || uses[first] > 1 {
+                    if let Some(second) = sense.iter().find(|x| x.as_str() != first) {
+                        t.push_str(&format!("; {second}"));
+                    }
+                }
+                t
+            })
+        })
+        .collect()
+}
+
 /// One line per group, columns aligned by terminal cells: right-aligned choice
 /// number, headword, right-aligned rank, alternates (when any group has them), gloss.
 /// `matched[i]` is the winning English gloss of entry `i`; `via[i]` the inflection
@@ -58,17 +85,10 @@ pub fn format(
     matched: Option<&[String]>,
     via: Option<&[Option<String>]>,
 ) -> Vec<String> {
-    let shown: Vec<_> = groups
-        .iter()
-        .map(|g| shown_gloss(&entries[g.primary], matched.map(|m| m[g.primary].as_str())))
-        .collect();
-    let mut uses: HashMap<&str, usize> = HashMap::new();
-    for (g, _) in shown.iter().flatten() {
-        *uses.entry(g).or_default() += 1;
-    }
+    let glosses = row_glosses(entries, groups, matched);
     let rows: Vec<(String, Option<String>, String, Option<String>)> = groups
         .iter()
-        .zip(&shown)
+        .zip(glosses)
         .map(|(g, gloss)| {
             let e = &entries[g.primary];
             let head = format!("{}【{}】", e.spelling, e.reading);
@@ -78,15 +98,6 @@ pub fn format(
                 .map(|&a| format!("{} ({})", entries[a].spelling, rank_label(entries[a].jpdb_rank)))
                 .collect();
             let alts = if alts.is_empty() { String::new() } else { format!("also {}", alts.join(", ")) };
-            let gloss = gloss.map(|(first, sense)| {
-                let mut t = first.to_string();
-                if first.chars().count() <= SHORT_GLOSS || uses[first] > 1 {
-                    if let Some(second) = sense.iter().find(|x| x.as_str() != first) {
-                        t.push_str(&format!("; {second}"));
-                    }
-                }
-                t
-            });
             (head, e.jpdb_rank.map(group_digits), alts, gloss)
         })
         .collect();

@@ -174,6 +174,76 @@ fn real_archives_import_and_exact_lookup() {
     // Direct lookups are unchanged at the head of the list.
     assert_eq!(inf("小学校", None)[0], ("小学校".into(), "しょうがっこう".into(), None));
 
+    // Shared query flow (CLI + HTTP): typed outcomes and JSON.
+    use jpdbalt::query::{self, Error as QErr};
+    use serde_json::json;
+    let lj = |q: &str, mode: &str, r: Option<&str>, p: Option<usize>, kr: Option<&str>| query::lookup_json(&conn, q, mode, r, p, kr);
+    let sl = lj("くれる", "auto", None, None, None).unwrap();
+    assert_eq!(sl["kind"], "shortlist");
+    assert_eq!(sl["matched_by"], "word");
+    assert_eq!(sl["groups"][0]["id"], json!({"seq": 1269130, "spelling": "くれる", "reading": "くれる"}));
+    assert_eq!(sl["groups"][0]["rank"], 40);
+    assert_eq!(sl["groups"][0]["alternates"][0]["id"]["spelling"], "呉れる");
+    assert_eq!(sl["groups"][0]["alternates"][0]["rank"], 30172);
+    assert_eq!(sl["groups"][1]["id"]["spelling"], "暮れる");
+    assert_eq!(lj("kureru", "auto", None, None, None).unwrap(), sl);
+    // pick opens the same group as the shortlist index; romaji tsuku pick 2 = 付く.
+    let ts = lj("tsuku", "auto", None, None, None).unwrap();
+    let picked = lj("tsuku", "vocabulary", None, Some(2), None).unwrap();
+    assert_eq!(picked["kind"], "entry");
+    assert_eq!(picked["id"], ts["groups"][1]["id"]);
+    assert_eq!(picked["id"]["spelling"], "付く");
+    assert!(picked["vocabulary"].as_array().unwrap().iter().any(|v| v["id"]["spelling"] == "気が付く"));
+    assert!(matches!(lj("tsuku", "auto", None, Some(99), None), Err(QErr::BadRequest(_))));
+    // Deinflection: entry with ordered labels; きた mixes exact and inflected groups.
+    let te = lj("切っている", "auto", None, None, None).unwrap();
+    assert_eq!((te["id"]["spelling"].as_str(), te["inflection"]["labels"].clone()), (Some("切る"), json!(["te-form", "いる"])));
+    let kita = lj("きた", "auto", None, None, None).unwrap();
+    assert_eq!(kita["groups"][0]["id"]["spelling"], "北");
+    assert!(kita["groups"][0]["inflection"].is_null());
+    assert!(kita["groups"].as_array().unwrap().iter().any(|g| g["id"]["spelling"] == "来る" && g["inflection"]["labels"] == json!(["past"])));
+    // Meaning: matched gloss kept per group (何々 → "wait…" from sense 3).
+    let mw = lj("wait", "meaning", None, None, None).unwrap();
+    assert_eq!((mw["matched_by"].as_str(), mw["groups"][0]["id"]["spelling"].as_str()), (Some("meaning"), Some("待つ")));
+    let nani = mw["groups"].as_array().unwrap().iter().find(|g| g["id"]["spelling"] == "何々").unwrap();
+    assert!(nani["gloss"].as_str().unwrap().starts_with("wait"), "{nani}");
+    // Spelling shares: JMdict forms have IDs, evidence-only kana spellings do not.
+    let sam = lj("侍", "auto", Some("さむらい"), None, None).unwrap();
+    let shares = sam["spelling_shares"].as_array().unwrap();
+    assert_eq!(shares[0]["id"]["spelling"], "侍");
+    assert!(shares[1]["id"].is_null() && shares[1]["spelling"] == "サムライ");
+    // Exact entry by ID: same shape, no inflection, 404 for unknown tuples.
+    let ex = query::entry_json(&conn, 1410590, "待つ", "まつ", false).unwrap();
+    let via = lj("待って", "auto", None, None, None).unwrap();
+    assert_eq!(ex["id"], via["id"]);
+    assert!(ex["inflection"].is_null() && via["inflection"]["labels"] == json!(["te-form"]));
+    assert_eq!(ex["senses"], via["senses"]);
+    assert!(matches!(query::entry_json(&conn, 1410590, "待つ", "まった", false), Err(QErr::NotFound(_))));
+    assert!(matches!(query::entry_json(&conn, 1, "待つ", "まつ", false), Err(QErr::NotFound(_))));
+    // Kanji: typed card, reading filter by aligned single-character ruby.
+    let card = jpdbalt::kanji::card(&conn, '時', Some("とき")).unwrap().unwrap();
+    assert!(card.vocabulary.iter().all(|w| w.spelling != "時間"));
+    assert_eq!(card.vocabulary[0].spelling, "時");
+    assert!(jpdbalt::kanji::card(&conn, '時', None).unwrap().unwrap().vocabulary.iter().any(|w| w.spelling == "時間"));
+    let toki = lj("時", "kanji", None, None, Some("toki")).unwrap();
+    assert_eq!(toki, lj("時", "kanji", None, None, Some("とき")).unwrap());
+    assert_eq!(toki["kanji_reading"], "とき");
+    assert_eq!(toki["vocabulary"].as_array().unwrap().len(), toki["vocabulary_total"].as_u64().unwrap() as usize);
+    let plain = lj("時", "kanji", None, None, None).unwrap();
+    assert_eq!(plain["vocabulary"].as_array().unwrap().len(), 10);
+    assert_eq!((plain["keyword"].as_str(), plain["onyomi"].clone()), (Some("time"), json!(["ジ"])));
+    assert!(matches!(lj("時", "auto", None, None, Some("toki")), Err(QErr::BadRequest(_))));
+    assert!(matches!(lj("時", "kanji", None, None, Some("時")), Err(QErr::BadRequest(_))));
+    assert!(matches!(lj("小", "kanji", Some("しょう"), None, None), Err(QErr::BadRequest(_))));
+    // Auto: lone Han miss falls back to the kanji card; reverse components.
+    assert_eq!(lj("亅", "auto", None, None, None).unwrap()["kind"], "kanji");
+    assert_eq!(lj("鬱", "auto", None, None, None).unwrap()["kind"], "entry");
+    let rev = lj("小", "used-in-kanji", None, None, None).unwrap();
+    assert_eq!(rev["kind"], "used_in_kanji");
+    assert!(rev["hosts"].as_array().unwrap().iter().any(|h| h["character"] == "少" && h["direct"] == true));
+    assert!(matches!(lj("xyzzyqq", "auto", None, None, None), Err(QErr::NotFound(_))));
+    assert!(matches!(lj("x", "bogus", None, None, None), Err(QErr::BadRequest(_))));
+
     // Vocabulary for 付く/つく: aligned つく compounds only, one row per sequence+reading,
     // by estimated word rank; no self, no 着く-only spelling.
     let v = jpdbalt::vocabulary(&conn, "付く", "つく").unwrap();
