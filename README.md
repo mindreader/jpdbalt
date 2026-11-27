@@ -23,22 +23,28 @@ nix develop -c cargo build --release --locked   # target/release/…
 
 ## Get the dictionary archives
 
-The importer needs these six files, unmodified, in one directory. Keep it outside the repository.
+The importer needs these six files, unmodified, in one directory. These commands assume you are in the clone root.
 
 ```sh
-mkdir -p ~/jpdbalt-sources && cd ~/jpdbalt-sources
+src="$HOME/jpdbalt-sources"
+mkdir -p "$src"
+(
+set -e
+checksums="$PWD/SHA256SUMS"
+cd "$src"
 curl -fLO https://github.com/yomidevs/jmdict-yomitan/releases/download/2026-11-26/JMdict_english.zip
 curl -fLO https://github.com/yomidevs/jmdict-yomitan/releases/download/2026-11-26/KANJIDIC_english.zip
 curl -fLO https://github.com/Doublevil/JmdictFurigana/releases/download/2.3.1%2B2026-11-25/JmdictFurigana.json.zip
 curl -fLO https://github.com/KanjiVG/kanjivg/releases/download/r20260714/kanjivg-20260714.xml.gz
 curl -fLO https://raw.githubusercontent.com/Kuuuube/yomitan-dictionaries/19abbf3328108a3719958f0f2cde13b494262898/dictionaries/JPDB_v2.2_Frequency_2024-10-13.zip
 curl -fLO https://raw.githubusercontent.com/Kuuuube/yomitan-dictionaries/19abbf3328108a3719958f0f2cde13b494262898/dictionaries/JPDB_v2.2_Frequency_Kana_2024-10-13.zip
-sha256sum -c --ignore-missing ~/jpdbalt/SHA256SUMS   # run from the archive directory; use your clone's path
+sha256sum -c --ignore-missing "$checksums"
+)
 ```
 
 `SHA256SUMS` also lists two optional references that the importer does not read: `JMdict_english_with_examples.zip` (JMdict with Tatoeba example sentences) and `JPDB_v2.2_Frequency_Kana_Display_Only_2024-10-13.zip`. URLs, row counts, formats and caveats for all eight are in [docs/dictionary-data.md](docs/dictionary-data.md).
 
-**Licenses.** The data is not covered by this repository's license.
+**Data licenses.** The archives and their upstream terms are separate from the code.
 - JMdict, KANJIDIC and JmdictFurigana: [EDRDG licence](https://www.edrdg.org/edrdg/licence.html) (CC BY-SA 4.0).
 - KanjiVG: [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/).
 - JPDB ranks: published by [Kuuuube/yomitan-dictionaries](https://github.com/Kuuuube/yomitan-dictionaries#jpdb-v22-frequency) from the [jpdb.io](https://jpdb.io/) corpus, with no explicit data license. Download them for your own use and do not redistribute them. Nix never fetches the JPDB files.
@@ -46,29 +52,36 @@ sha256sum -c --ignore-missing ~/jpdbalt/SHA256SUMS   # run from the archive dire
 ## Import and look up
 
 ```sh
-jpdbalt import --sources ~/jpdbalt-sources --db ~/jpdbalt.sqlite
+./result/bin/jpdbalt import --sources "$HOME/jpdbalt-sources" --db "$HOME/jpdbalt.sqlite"
 ```
 
 `import` reads the archives without modifying them. It refuses to overwrite an existing `--db` path. It builds a sibling temporary file, checks integrity and only then publishes it under the requested name. The database holds only derived data: to rebuild, delete it and import again (about 10 s). After an upgrade that changes the schema, `lookup` asks you to rebuild.
 
 ```sh
-db=~/jpdbalt.sqlite
-jpdbalt lookup --db $db 小学校                      # one match: full entry, rank, furigana
-jpdbalt lookup --db $db tsuku                       # several: numbered shortlist (same as つく)
-jpdbalt lookup --db $db --pick 2 tsuku --vocabulary # choice 2 (付く) plus longer words containing it
-jpdbalt lookup --db $db 待って                      # inflected → 待つ (te-form)
-jpdbalt lookup --db $db --meaning wait              # English gloss search
-jpdbalt lookup --db $db --kanji 時 --kanji-reading toki   # kanji card; vocabulary where 時 reads とき
-jpdbalt lookup --db $db --used-in-kanji 小          # glyphs with 小 as a KanjiVG component
+db="$HOME/jpdbalt.sqlite"
+./result/bin/jpdbalt lookup --db "$db" 小学校                      # one match: full entry, rank, furigana
+./result/bin/jpdbalt lookup --db "$db" tsuku                       # several: numbered shortlist (same as つく)
+./result/bin/jpdbalt lookup --db "$db" --pick 2 tsuku --vocabulary # choice 2 (付く) plus longer words containing it
+./result/bin/jpdbalt lookup --db "$db" 待って                      # inflected → 待つ (te-form)
+./result/bin/jpdbalt lookup --db "$db" --meaning wait              # English gloss search
+./result/bin/jpdbalt lookup --db "$db" --kanji 時 --kanji-reading toki   # kanji card; vocabulary where 時 reads とき
+./result/bin/jpdbalt lookup --db "$db" --used-in-kanji 小          # glyphs with 小 as a KanjiVG component
 ```
 
 Without a flag, lookup tries words first: exact spelling or reading, romaji converted to kana, and deinflection. Only when nothing matches does it fall back to a kanji card for a single character, then to English meanings. Exit status is 0 for a result, 1 for no match and 2 for usage or other errors. Matching, grouping and ordering rules are in [docs/lookup.md](docs/lookup.md).
 
 ## JSON API
 
+From the clone root, start the server in one terminal:
+
 ```sh
 install -d -m 700 ~/.cache/jpdbalt-server
-jpdbalt-server --sources ~/jpdbalt-sources --cache-dir ~/.cache/jpdbalt-server --port 7457
+./result/bin/jpdbalt-server --sources "$HOME/jpdbalt-sources" --cache-dir "$HOME/.cache/jpdbalt-server" --port 7457
+```
+
+Then query it from another terminal:
+
+```sh
 curl 'http://127.0.0.1:7457/v1/lookup?q=tsuku&pick=2'
 curl --get http://127.0.0.1:7457/v1/lookup --data-urlencode q=時 --data 'mode=kanji&kanji_reading=toki'
 ```
@@ -81,7 +94,7 @@ Routes, errors and the disabled-by-default NixOS module are documented in [docs/
 
 ## Estimates
 
-JPDB gives each (spelling, reading) a rank; lower means more frequent. Entries show that original rank as `rank N`. The estimates below combine ranks using the weight
+JPDB supplies ranks for many spellings with readings and some kana spellings without readings; lower means more frequent. Entries show that original rank as `rank N`. The estimates below combine ranks using the weight
 
     w(r) = 1 / (r + 100)
 
