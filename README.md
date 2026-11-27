@@ -39,3 +39,16 @@ Both add-ons passed archive checks, parsed successfully, and match their publish
 - **Ordering words containing 小.** Literal spelling search in the plain JMdict ZIP gives 1,595 distinct spelling/reading pairs across 1,490 spellings (including standalone 小, phrases and proper names). An exact spelling/reading join to the exact JPDB ZIP ranks 864 pairs; 731 are unmatched. The first matches are 小さい/ちいさい (334), 小さな/ちいさな (539), 小/しょう (2064), 小学校/しょうがっこう (2883), and 小説/しょうせつ (3302). These are ranks, not occurrence counts; a missing rank does not mean zero use.
 - **Lexical split vs. dictionary relation.** JMdict has separate entries for 小学校/しょうがっこう (`1347870`), 小/しょう (`2083540`) and 学校/がっこう (`1206730`). Their spellings and readings yield the candidate 小 + 学校, not a curated parent–child relation. A local check with [SudachiPy 0.7.0](https://pypi.org/project/SudachiPy/0.7.0/) and [SudachiDict-core 20261015](https://pypi.org/project/SudachiDict-core/20261015/) yielded 小 + 学校 in mode **A** and kept 小学校 whole in modes **B and C**. That is a tokenizer choice, not a universal decomposition; Sudachi was only used for this check and is not in the inventory.
 - **Furigana.** Join by both `text` and `reading`. Ordered `furigana` spans have `ruby` (base text) and optional `rt` (reading). Actual examples: 小学校/しょうがっこう → 小[しょう]・学[がっ]・校[こう]; 止まる/とまる → 止[と]・まる; 鳴き声/なきごえ → 鳴[な]・き・声[ごえ]; 五月雨/さみだれ is a single span. These are reading alignments, not lexical boundaries. The add-on does not choose a reading from context or align arbitrary sentences. It uses a differently dated JMdict snapshot; not every pair is guaranteed to join.
+
+## Local lexicon CLI
+
+A Rust CLI builds a rebuildable SQLite lexicon from `JMdict_english.zip`, `JPDB_v2.2_Frequency_2024-10-13.zip` and `JmdictFurigana.json.zip` (read in place, never modified) and does exact lookups. The database holds only derived dictionary data; delete and rebuild it at will. Toolchain is pinned by `flake.lock`.
+
+```sh
+nix develop -c cargo build --release --locked
+nix develop -c cargo test --release --locked   # reads archives from JPDBALT_SOURCES (default /home/toad/working/jpdbalt)
+target/release/jpdbalt import --sources /home/toad/working/jpdbalt --db DIR/lexicon.sqlite
+target/release/jpdbalt lookup --db DIR/lexicon.sqlite 小学校 [--reading しょうがっこう]
+```
+
+`import` refuses an existing `--db` path; it builds in a sibling `*-building-PID` file and hard-links it into place only after an integrity check. To rebuild, remove the old database first. `lookup` matches the spelling exactly (kana-only words are spelled in kana) and exits 1 when nothing matches. Each JMdict sequence/spelling/reading stays a separate result with its own numbered senses; glosses come only from sense rows, not `forms` rows, and reading-less redirect rows are skipped. JPDB ranks and ruby attach only by exact spelling + reading; reading-less JPDB rows and keys with several ranks are left unranked. Source digests, revisions and import counts are in the `meta` table.

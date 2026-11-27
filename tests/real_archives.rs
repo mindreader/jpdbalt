@@ -56,10 +56,11 @@ fn real_archives_import_and_exact_lookup() {
     let seqs: Vec<_> = jpdbalt::lookup(&conn, "居る", None).unwrap().iter().map(|x| (x.seq, x.reading.clone())).collect();
     assert!(seqs.contains(&(1577980, "いる".into())) && seqs.contains(&(1577985, "おる".into())), "{seqs:?}");
 
-    for sql in [jpdbalt::LOOKUP_SQL, jpdbalt::SENSE_SQL] {
+    let lookup_params = rusqlite::params!["小学校", "しょうがっこう"];
+    for (sql, params) in [(jpdbalt::LOOKUP_SQL, lookup_params), (jpdbalt::SENSE_SQL, rusqlite::params![1])] {
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let plan: Vec<String> = stmt
-            .query_map(rusqlite::params!["小学校", "しょうがっこう"], |r| r.get(3))
+            .query_map(params, |r| r.get(3))
             .unwrap()
             .map(Result::unwrap)
             .collect();
