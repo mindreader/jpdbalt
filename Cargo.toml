@@ -9,6 +9,7 @@ anyhow = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 quick-xml = "0.38"
 rusqlite = { version = "0.34", features = ["bundled"] }
+httparse = "1.10"
 serde_json = "1"
 sha2 = "0.10"
 unicode-width = "0.2"
