@@ -5,7 +5,7 @@ use std::time::Instant;
 
 const USAGE: &str = "usage:
   jpdbalt import --sources DIR --db PATH
-  jpdbalt lookup --db PATH [--reading READING] [--pick N] SPELLING_OR_READING";
+  jpdbalt lookup --db PATH [--reading READING] [--pick N] [--vocabulary] SPELLING_OR_READING";
 
 fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
     match args.next() {
@@ -18,6 +18,7 @@ fn run() -> Result<ExitCode> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_default();
     let (mut sources, mut db, mut reading, mut word, mut pick) = (None, None, None, None, None);
+    let mut vocabulary = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--sources" => sources = Some(PathBuf::from(take_value(&mut args, &a)?)),
@@ -27,6 +28,7 @@ fn run() -> Result<ExitCode> {
                 Ok(n) if n >= 1 => pick = Some(n),
                 _ => bail!("--pick needs a positive number\n{USAGE}"),
             },
+            "--vocabulary" => vocabulary = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(ExitCode::SUCCESS);
@@ -53,14 +55,23 @@ fn run() -> Result<ExitCode> {
                 eprintln!("no exact entry for {word}");
                 return Ok(ExitCode::from(1));
             }
-            match (pick, entries.len()) {
+            let selected = match (pick, entries.len()) {
                 (Some(n), len) if n > len => bail!("--pick {n} is out of range; {word} has {len} matches"),
-                (Some(n), _) => println!("{}", jpdbalt::format_entry(&entries[n - 1])),
-                (None, 1) => println!("{}", jpdbalt::format_entry(&entries[0])),
+                (Some(n), _) => &entries[n - 1],
+                (None, 1) => &entries[0],
                 (None, _) => {
                     for (i, e) in entries.iter().enumerate() {
                         println!("{}", jpdbalt::format_choice(i + 1, e));
                     }
+                    return Ok(ExitCode::SUCCESS);
+                }
+            };
+            println!("{}", jpdbalt::format_entry(selected));
+            if vocabulary {
+                let vocab = jpdbalt::vocabulary(&conn, &selected.spelling, &selected.reading)?;
+                println!("\nVocabulary containing {}【{}】: {}", selected.spelling, selected.reading, vocab.len());
+                for v in &vocab {
+                    println!("{}", jpdbalt::format_vocab(v));
                 }
             }
             Ok(ExitCode::SUCCESS)

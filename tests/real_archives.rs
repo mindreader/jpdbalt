@@ -87,6 +87,30 @@ fn real_archives_import_and_exact_lookup() {
     for s in ["着く", "付く"] {
         assert!(kana.iter().any(|x| x.spelling == s), "{s} missing");
     }
+    // Vocabulary for 付く/つく: aligned つく compounds only, ranked, no self, no 着く.
+    let v = jpdbalt::vocabulary(&conn, "付く", "つく").unwrap();
+    let pos = |s: &str| v.iter().position(|x| x.spelling == s);
+    let (a, b, c) = (pos("気が付く").unwrap(), pos("張り付く").unwrap(), pos("凍り付く").unwrap());
+    assert!(a < b && b < c, "{a} {b} {c}");
+    assert_eq!(
+        (v[a].jpdb_rank, v[b].jpdb_rank, v[c].jpdb_rank),
+        (Some(3278), Some(5956), Some(11544))
+    );
+    assert!(v.iter().all(|x| x.spelling != "付く" && !x.spelling.contains("着く")));
+    assert!(pos("気付く").is_none() && pos("色付く").is_none(), "づく readings must be excluded");
+    let ranks: Vec<_> = v.iter().map(|x| x.jpdb_rank.unwrap_or(i64::MAX)).collect();
+    assert!(ranks.windows(2).all(|w| w[0] <= w[1]));
+    // 朝日/あさひ exists under two sequences but is listed once, with a gloss.
+    let v = jpdbalt::vocabulary(&conn, "朝", "あさ").unwrap();
+    let hits: Vec<_> = v.iter().filter(|x| x.spelling == "朝日" && x.reading == "あさひ").collect();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(hits[0].gloss.is_some());
+    let mut keys: Vec<_> = v.iter().map(|x| (&x.spelling, &x.reading)).collect();
+    let n = keys.len();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), n);
+
     // --reading filters both branches exactly.
     let e = jpdbalt::lookup(&conn, "いる", Some("おる")).unwrap();
     assert!(e.is_empty(), "{e:?}");

@@ -509,6 +509,116 @@ pub fn format_entry(e: &Entry) -> String {
     s
 }
 
+/// A compound containing the selected form, deduplicated by spelling + reading.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vocab {
+    pub spelling: String,
+    pub reading: String,
+    pub jpdb_rank: Option<i64>,
+    pub gloss: Option<String>,
+}
+
+/// Candidate compounds: strictly longer spellings containing `?1`. Substring search
+/// cannot use an index, so this scans `form_key` once (~300k short rows).
+pub const VOCAB_SQL: &str = "
+SELECT f.spelling, f.reading, j.rank, r.ruby
+FROM form f
+LEFT JOIN jpdb_rank j ON j.spelling = f.spelling AND j.reading = f.reading
+LEFT JOIN furigana r ON r.spelling = f.spelling AND r.reading = f.reading
+WHERE instr(f.spelling, ?1) > 0 AND f.spelling <> ?1
+GROUP BY f.spelling, f.reading
+ORDER BY j.rank IS NULL, j.rank, f.spelling, f.reading";
+
+/// First gloss of the lowest sequence that has one, so duplicates resolve consistently.
+pub const VOCAB_GLOSS_SQL: &str = "
+SELECT s.glosses FROM form f JOIN sense s ON s.form_id = f.id
+WHERE f.spelling = ?1 AND f.reading = ?2 AND s.glosses <> '[]'
+ORDER BY f.seq, s.sense_no LIMIT 1";
+
+/// Alignment units `(text chars, reading)`: an annotated ruby span is indivisible,
+/// unannotated kana aligns char by char. `None` when the stored ruby (or, without
+/// ruby, an identical kana spelling) does not reproduce spelling and reading exactly.
+fn alignment_units(spelling: &str, reading: &str, ruby: Option<&str>) -> Option<Vec<(Vec<char>, String)>> {
+    let mut units = Vec::new();
+    match ruby {
+        Some(ruby) => {
+            for tok in ruby.split(' ') {
+                match tok.strip_suffix(']').and_then(|t| t.split_once('[')) {
+                    Some((base, rt)) if !base.is_empty() && !rt.is_empty() => {
+                        units.push((base.chars().collect(), rt.to_string()))
+                    }
+                    _ if !tok.is_empty() && !tok.contains(['[', ']']) => {
+                        units.extend(tok.chars().map(|c| (vec![c], c.to_string())))
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        None if spelling == reading => units.extend(spelling.chars().map(|c| (vec![c], c.to_string()))),
+        None => return None,
+    }
+    let text: String = units.iter().flat_map(|u| u.0.iter()).collect();
+    let read: String = units.iter().map(|u| u.1.as_str()).collect();
+    (text == spelling && read == reading).then_some(units)
+}
+
+/// True if some occurrence of `part` in the compound starts and ends on alignment-unit
+/// boundaries and the covered units read exactly `part_reading`.
+pub fn contains_aligned(spelling: &str, reading: &str, ruby: Option<&str>, part: &str, part_reading: &str) -> bool {
+    let Some(units) = alignment_units(spelling, reading, ruby) else { return false };
+    let part: Vec<char> = part.chars().collect();
+    for start in 0..units.len() {
+        let (mut chars, mut read) = (Vec::new(), String::new());
+        for u in &units[start..] {
+            chars.extend_from_slice(&u.0);
+            read.push_str(&u.1);
+            if chars.len() >= part.len() {
+                break;
+            }
+        }
+        if chars == part && read == part_reading {
+            return true;
+        }
+    }
+    false
+}
+
+/// Vocabulary containing the selected form's spelling with the same aligned reading.
+pub fn vocabulary(conn: &Connection, spelling: &str, reading: &str) -> Result<Vec<Vocab>> {
+    let mut cands = conn.prepare_cached(VOCAB_SQL)?;
+    let mut gloss = conn.prepare_cached(VOCAB_GLOSS_SQL)?;
+    let rows = cands
+        .query_map([spelling], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<String>>(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (sp, rd, rank, ruby) in rows {
+        if !contains_aligned(&sp, &rd, ruby.as_deref(), spelling, reading) {
+            continue;
+        }
+        let g: Option<String> = gloss.query_row(params![sp, rd], |r| r.get(0)).optional()?;
+        let g = match g {
+            Some(json) => serde_json::from_str::<Vec<String>>(&json)?.into_iter().next(),
+            None => None,
+        };
+        out.push(Vocab { spelling: sp, reading: rd, jpdb_rank: rank, gloss: g });
+    }
+    Ok(out)
+}
+
+pub fn format_vocab(v: &Vocab) -> String {
+    let mut s = format!("  {}【{}】", v.spelling, v.reading);
+    match v.jpdb_rank {
+        Some(rank) => s.push_str(&format!(" rank {rank}")),
+        None => s.push_str(" unranked"),
+    }
+    if let Some(g) = &v.gloss {
+        s.push_str(&format!(" — {g}"));
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,6 +644,21 @@ mod tests {
         assert_eq!(normalize_query("付く"), "付く");
         assert_eq!(normalize_query("つく"), "つく");
         assert_eq!(normalize_query("q"), "q");
+    }
+
+    #[test]
+    fn aligned_containment() {
+        let r = Some("気[き] が 付[つ] くと");
+        assert!(contains_aligned("気が付くと", "きがつくと", r, "付く", "つく"));
+        assert!(!contains_aligned("気が付くと", "きがつくと", r, "付く", "づく"));
+        assert!(!contains_aligned("気付く", "きづく", Some("気[き] 付[づ] く"), "付く", "つく"));
+        // A grouped ruby span cannot be split.
+        assert!(!contains_aligned("五月雨", "さみだれ", Some("五月雨[さみだれ]"), "月", "つき"));
+        // Without ruby only identical kana spellings align.
+        assert!(contains_aligned("くっつく", "くっつく", None, "つく", "つく"));
+        assert!(!contains_aligned("張付く", "はりつく", None, "付く", "つく"));
+        // Ruby that doesn't reproduce the reading is treated as unavailable.
+        assert!(!contains_aligned("気が付く", "きがつく", Some("気[け] が 付[つ] く"), "付く", "つく"));
     }
 
     #[test]
