@@ -50,8 +50,14 @@ fn shown_gloss<'a>(e: &'a Entry, matched: Option<&'a str>) -> Option<(&'a str, &
 
 /// One line per group, columns aligned by terminal cells: right-aligned choice
 /// number, headword, right-aligned rank, alternates (when any group has them), gloss.
-/// `matched[i]` is the winning English gloss of entry `i`.
-pub fn format(entries: &[Entry], groups: &[Group], matched: Option<&[String]>) -> Vec<String> {
+/// `matched[i]` is the winning English gloss of entry `i`; `via[i]` the inflection
+/// label of entry `i` (shown for the group head, in its own column).
+pub fn format(
+    entries: &[Entry],
+    groups: &[Group],
+    matched: Option<&[String]>,
+    via: Option<&[Option<String>]>,
+) -> Vec<String> {
     let shown: Vec<_> = groups
         .iter()
         .map(|g| shown_gloss(&entries[g.primary], matched.map(|m| m[g.primary].as_str())))
@@ -89,14 +95,26 @@ pub fn format(entries: &[Entry], groups: &[Group], matched: Option<&[String]>) -
     let digits_w = rows.iter().filter_map(|r| r.1.as_ref().map(String::len)).max().unwrap_or(0);
     let rank_w = rows.iter().map(|r| if r.1.is_some() { 5 + digits_w } else { "unranked".len() }).max().unwrap_or(0);
     let alt_w = rows.iter().map(|r| r.2.width()).max().unwrap_or(0);
+    let vias: Vec<String> = groups
+        .iter()
+        .map(|g| match via.and_then(|v| v[g.primary].as_deref()) {
+            Some(l) => format!("← {l}"),
+            None => String::new(),
+        })
+        .collect();
+    let via_w = vias.iter().map(|v| v.width()).max().unwrap_or(0);
     rows.iter()
+        .zip(&vias)
         .enumerate()
-        .map(|(i, (head, digits, alts, gloss))| {
+        .map(|(i, ((head, digits, alts, gloss), via))| {
             let rank = match digits {
                 Some(d) => format!("rank {d:>digits_w$}"),
                 None => "unranked".to_string(),
             };
             let mut s = format!("{:>n_w$}. {head}{}  {rank}{}", i + 1, pad(head, head_w), " ".repeat(rank_w - rank.len()));
+            if via_w > 0 {
+                s.push_str(&format!("  {via}{}", pad(via, via_w)));
+            }
             if alt_w > 0 {
                 s.push_str(&format!("  {alts}{}", pad(alts, alt_w)));
             }
@@ -160,7 +178,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            format(&es, &gs, None),
+            format(&es, &gs, None, None),
             [
                 "1. くれる【くれる】  rank     40  also 呉れる (rank 30,172)  — to give; to let one have",
                 "2. 暮れる【くれる】  rank  7,745  also 昏れる (unranked)     — to get dark; to grow dark",
@@ -183,10 +201,27 @@ mod tests {
         let mut es: Vec<Entry> = (1..=9).map(|i| entry(i, "ご", "ご", Some(i * 1111), &[&["x"]])).collect();
         es[0].jpdb_rank = Some(12);
         es.push(entry(10, "ABC", "えーびーしー", None, &[&["abc"]]));
-        let lines = format(&es, &group(&es), None);
+        let lines = format(&es, &group(&es), None, None);
         assert_aligned(&lines);
         assert!(lines[0].starts_with(" 1. ご【ご】") && lines[9].starts_with("10. ABC【えーびーしー】"), "{lines:#?}");
         assert!(lines[0].contains("rank    12  — x") && lines[9].contains("unranked "), "{lines:#?}");
+    }
+
+    #[test]
+    fn inflection_column_for_group_heads() {
+        let es = [
+            entry(1, "北", "きた", Some(600), &[&["north"]]),
+            entry(2, "来る", "くる", Some(90), &[&["to come", "to approach"]]),
+        ];
+        let via = [None, Some("past".to_string())];
+        let lines = format(&es, &group(&es), None, Some(&via));
+        assert_eq!(
+            lines,
+            [
+                "1. 北【きた】    rank 600          — north",
+                "2. 来る【くる】  rank  90  ← past  — to come; to approach",
+            ]
+        );
     }
 
     #[test]
@@ -198,7 +233,7 @@ mod tests {
             entry(4, "伍", "ご", None, &[]),
         ];
         assert_eq!(
-            format(&es, &group(&es), None),
+            format(&es, &group(&es), None, None),
             [
                 "1. 碁【ご】  rank 1    — go (board game); igo",
                 "2. 棋【ご】  rank 2    — go (board game)",
@@ -219,7 +254,7 @@ mod tests {
         let matched: Vec<String> = ["to wait", "wait", "to wait"].map(String::from).into();
         let gs = group(&es);
         assert_eq!(
-            format(&es, &gs, Some(&matched)),
+            format(&es, &gs, Some(&matched), None),
             [
                 "1. 待つ【まつ】      rank   102  also 俟つ (unranked)  — to wait; to await",
                 "2. 何々【なになに】  rank 9,000                        — wait; hold on",

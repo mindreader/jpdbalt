@@ -99,10 +99,12 @@ fn run() -> Result<ExitCode> {
                     }
                 };
             }
-            // Word-first: exact spelling/reading (romaji converted); only on a miss fall
-            // back to a kanji card for a lone Han character, then to English meanings.
-            // Meaning hits carry the matched gloss for the shortlist; word hits don't.
+            // Word-first: exact spelling/reading (romaji converted) plus POS-checked
+            // deinflections; only when neither matches fall back to a kanji card for a
+            // lone Han character, then to English meanings. Meaning hits carry the
+            // matched gloss for the shortlist; word hits may carry an inflection label.
             let mut matched: Option<Vec<String>> = None;
+            let mut via: Option<Vec<Option<jpdbalt::inflected::Via>>> = None;
             let mut by_meaning = |conn: &rusqlite::Connection| -> Result<Vec<jpdbalt::Entry>> {
                 let hits = jpdbalt::meaning::search(conn, &word, reading.as_deref())?;
                 let (entries, glosses) = hits.into_iter().map(|h| (h.entry, h.gloss)).unzip();
@@ -112,7 +114,10 @@ fn run() -> Result<ExitCode> {
             let entries = if meaning {
                 by_meaning(&conn)?
             } else {
-                let mut entries = jpdbalt::lookup(&conn, &jpdbalt::normalize_query(&word), reading.as_deref())?;
+                let found =
+                    jpdbalt::inflected::lookup_inflected(&conn, &jpdbalt::normalize_query(&word), reading.as_deref())?;
+                let (mut entries, vias): (Vec<_>, Vec<_>) = found.into_iter().map(|f| (f.entry, f.via)).unzip();
+                via = Some(vias);
                 if entries.is_empty() && !vocabulary {
                     if let Some(ch) = single_char(&word).filter(|&c| is_han(c) && reading.is_none() && pick.is_none()) {
                         if let Some(card) = jpdbalt::kanji::lookup(&conn, ch)? {
@@ -120,6 +125,7 @@ fn run() -> Result<ExitCode> {
                             return Ok(ExitCode::SUCCESS);
                         }
                     }
+                    via = None;
                     entries = by_meaning(&conn)?;
                 }
                 entries
@@ -130,17 +136,23 @@ fn run() -> Result<ExitCode> {
             }
             // Shortlist and --pick both count groups (JMdict sequence + reading).
             let groups = jpdbalt::shortlist::group(&entries);
-            let selected = match (pick, groups.len()) {
+            let labels: Option<Vec<Option<String>>> =
+                via.as_ref().map(|v| v.iter().map(|x| x.as_ref().map(|x| x.label())).collect());
+            let index = match (pick, groups.len()) {
                 (Some(n), len) if n > len => bail!("--pick {n} is out of range; {word} has {len} matches"),
-                (Some(n), _) => &entries[groups[n - 1].primary],
-                (None, 1) => &entries[groups[0].primary],
+                (Some(n), _) => groups[n - 1].primary,
+                (None, 1) => groups[0].primary,
                 (None, _) => {
-                    for line in jpdbalt::shortlist::format(&entries, &groups, matched.as_deref()) {
+                    for line in jpdbalt::shortlist::format(&entries, &groups, matched.as_deref(), labels.as_deref()) {
                         println!("{line}");
                     }
                     return Ok(ExitCode::SUCCESS);
                 }
             };
+            let selected = &entries[index];
+            if let Some(v) = via.as_ref().and_then(|v| v[index].as_ref()) {
+                println!("{word} ← {} ({})", v.base, v.label());
+            }
             println!("{}", jpdbalt::format_entry(selected));
             let shares = jpdbalt::shares::spelling_shares(&conn, selected.seq, &selected.reading)?;
             if !shares.is_empty() {

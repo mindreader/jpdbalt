@@ -131,7 +131,7 @@ fn real_archives_import_and_exact_lookup() {
     // separate; the soybean row gets its explaining second gloss; くれる 40 heads its group.
     let go = jpdbalt::lookup(&conn, "ご", None).unwrap();
     let groups = jpdbalt::shortlist::group(&go);
-    let lines = jpdbalt::shortlist::format(&go, &groups, None);
+    let lines = jpdbalt::shortlist::format(&go, &groups, None, None);
     let soy: Vec<_> = lines.iter().filter(|l| l.contains("呉【ご】")).collect();
     assert_eq!(soy.len(), 2, "{lines:#?}");
     assert!(soy[0].contains("also 豆油 (rank 224,150), 豆汁 (rank 231,385)") && soy[0].contains("— go; soy beans"), "{soy:?}");
@@ -141,9 +141,38 @@ fn real_archives_import_and_exact_lookup() {
     assert!(gloss_col.windows(2).all(|w| w[0] == w[1]), "{lines:#?}");
     let kureru = jpdbalt::lookup(&conn, "くれる", None).unwrap();
     let kg = jpdbalt::shortlist::group(&kureru);
-    let kl = jpdbalt::shortlist::format(&kureru, &kg, None);
+    let kl = jpdbalt::shortlist::format(&kureru, &kg, None, None);
     assert!(kl[0].starts_with("1. くれる【くれる】  rank    40  also 呉れる (rank 30,172)"), "{kl:#?}");
     assert_eq!((kureru[kg[1].primary].spelling.as_str(), kureru[kg[1].primary].jpdb_rank), ("暮れる", Some(7745)));
+
+    // Deinflection (engine: jpdbalt::deinflect): exact matches first, POS-checked
+    // dictionary forms after, each with its transform chain.
+    let inf = |q: &str, r: Option<&str>| -> Vec<(String, String, Option<String>)> {
+        jpdbalt::inflected::lookup_inflected(&conn, &jpdbalt::normalize_query(q), r)
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.entry.spelling, f.entry.reading, f.via.map(|v| v.label())))
+            .collect()
+    };
+    let first = |q: &str| inf(q, None).into_iter().next().unwrap();
+    assert_eq!(first("待って"), ("待つ".into(), "まつ".into(), Some("te-form".into())));
+    assert_eq!(first("まって"), first("matte"));
+    assert_eq!(first("まって").0, "待つ");
+    assert_eq!(first("離させる"), ("離す".into(), "はなす".into(), Some("causative".into())));
+    assert_eq!(first("切っている"), ("切る".into(), "きる".into(), Some("te-form + いる".into())));
+    assert_eq!(first("高かった"), ("高い".into(), "たかい".into(), Some("past".into())));
+    assert_eq!(first("食べなかった").0, "食べる");
+    assert_eq!(first("待ちます").0, "待つ");
+    let kita = inf("きた", None);
+    assert_eq!((kita[0].0.as_str(), kita[0].2.as_deref()), ("北", None), "{kita:?}");
+    let pos = |s: &str| kita.iter().position(|x| x.0 == s && x.2.is_some());
+    assert!(pos("来る").is_some() && pos("着る").is_some(), "{kita:?}");
+    assert!(kita.iter().all(|x| x.2.is_none() || x.0 != "北"));
+    // --reading filters the dictionary reading; kanji guesses only match that spelling.
+    assert!(inf("きた", Some("くる")).iter().all(|x| x.1 == "くる"));
+    assert!(inf("待って", None).iter().all(|x| x.0 == "待つ"));
+    // Direct lookups are unchanged at the head of the list.
+    assert_eq!(inf("小学校", None)[0], ("小学校".into(), "しょうがっこう".into(), None));
 
     // Vocabulary for 付く/つく: aligned つく compounds only, one row per sequence+reading,
     // by estimated word rank; no self, no 着く-only spelling.
