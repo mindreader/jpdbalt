@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod deinflect;
+pub mod fetch;
 pub mod inflected;
 pub mod kanji;
 pub mod meaning;

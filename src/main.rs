@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 const USAGE: &str = "usage:
+  jpdbalt sources fetch --sources DIR
   jpdbalt import --sources DIR --db PATH
   jpdbalt lookup --db PATH [--reading READING] [--pick N] [--vocabulary | --meaning] QUERY
   jpdbalt lookup --db PATH --kanji CHARACTER [--kanji-reading KANA]
@@ -20,6 +21,9 @@ fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
 fn run() -> Result<ExitCode> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_default();
+    if cmd == "sources" {
+        return sources_fetch(args);
+    }
     let (mut sources, mut db, mut reading, mut word, mut pick) = (None, None, None, None, None);
     let mut kanji_reading = None;
     let (mut vocabulary, mut meaning, mut kanji, mut used_in) = (false, false, false, false);
@@ -87,6 +91,27 @@ fn run() -> Result<ExitCode> {
         }
         _ => bail!("unknown command {cmd:?}\n{USAGE}"),
     }
+}
+
+/// The only networked command: downloads missing pinned archives, verifying all six.
+fn sources_fetch(mut args: impl Iterator<Item = String>) -> Result<ExitCode> {
+    if args.next().as_deref() != Some("fetch") {
+        bail!("expected `sources fetch`\n{USAGE}");
+    }
+    let mut dir = None;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--sources" if dir.is_none() => dir = Some(PathBuf::from(take_value(&mut args, &a)?)),
+            _ => bail!("unexpected argument {a}\n{USAGE}"),
+        }
+    }
+    let Some(dir) = dir else { bail!("--sources is required\n{USAGE}") };
+    jpdbalt::fetch::fetch(&dir, &mut |name, outcome| match outcome {
+        jpdbalt::fetch::Outcome::Present => eprintln!("ok       {name} (sha256 matches, kept)"),
+        jpdbalt::fetch::Outcome::Fetched => eprintln!("fetched  {name} (sha256 verified)"),
+    })?;
+    eprintln!("{} holds all six pinned archives", dir.display());
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_outcome(word: &str, outcome: &Outcome) {
