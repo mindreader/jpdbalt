@@ -124,6 +124,130 @@ pub fn import_study_freq(conn: &Connection) -> Result<u64> {
     Ok(scored.len() as u64)
 }
 
+/// Reading evidence per (glyph, aligned kana): distinct (spelling, reading) pairs with
+/// an exact JPDB rank whose JmdictFurigana spans give that glyph alone that kana.
+const READING_SCHEMA: &str = "
+CREATE TABLE kanji_reading (
+  ch TEXT NOT NULL,
+  kana TEXT NOT NULL,
+  score REAL NOT NULL,
+  pairs INTEGER NOT NULL,
+  best_spelling TEXT NOT NULL,
+  best_reading TEXT NOT NULL,
+  best_rank INTEGER NOT NULL,
+  PRIMARY KEY (ch, kana)
+) WITHOUT ROWID;
+";
+
+/// Readings below this raw share (before rounding) go to the Rare line.
+pub const MAJOR_SHARE: f64 = 0.02;
+
+/// Builds `kanji_reading` from raw JmdictFurigana rows (`[{text, reading, furigana}]`)
+/// and the already-filled `jpdb_rank`. Only spans whose base is exactly one Han
+/// character with an `rt` count; multi-character spans and unaligned glyphs are skipped.
+/// Each (spelling, reading, glyph, kana) votes once with 1/(rank + 100).
+pub fn import_reading_mix(conn: &Connection, rows: &Value) -> Result<u64> {
+    use std::collections::{HashMap, HashSet};
+    conn.execute_batch(READING_SCHEMA)?;
+    let mut rank_of =
+        conn.prepare("SELECT rank FROM jpdb_rank WHERE spelling = ?1 AND reading = ?2")?;
+    let mut seen: HashSet<(String, String, char, String)> = HashSet::new();
+    // (glyph, kana) -> (score, pairs, best (rank, spelling, reading))
+    type Evidence = (f64, i64, (i64, String, String));
+    let mut acc: HashMap<(char, String), Evidence> = HashMap::new();
+    for row in rows
+        .as_array()
+        .ok_or_else(|| anyhow!("furigana is not an array"))?
+    {
+        let (Some(text), Some(reading)) = (
+            row.get("text").and_then(Value::as_str),
+            row.get("reading").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let Some(spans) = row.get("furigana").and_then(Value::as_array) else {
+            continue;
+        };
+        let Some(rank) = rank_of
+            .query_row([text, reading], |r| r.get::<_, i64>(0))
+            .optional()?
+        else {
+            continue;
+        };
+        for span in spans {
+            let (Some(base), Some(kana)) = (
+                span.get("ruby").and_then(Value::as_str),
+                span.get("rt").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let Some(c) = single_char(base).filter(|&c| is_han(c)) else {
+                continue;
+            };
+            if kana.is_empty() || !seen.insert((text.into(), reading.into(), c, kana.into())) {
+                continue;
+            }
+            let best = (rank, text.to_string(), reading.to_string());
+            let e = acc
+                .entry((c, kana.to_string()))
+                .or_insert((0.0, 0, best.clone()));
+            e.0 += 1.0 / (rank as f64 + RANK_OFFSET);
+            e.1 += 1;
+            if best < e.2 {
+                e.2 = best;
+            }
+        }
+    }
+    let mut ins = conn.prepare(
+        "INSERT INTO kanji_reading (ch, kana, score, pairs, best_spelling, best_reading, best_rank)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for ((c, kana), (score, pairs, (rank, sp, rd))) in &acc {
+        ins.execute(params![c.to_string(), kana, score, pairs, sp, rd, rank])?;
+    }
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('count.kanji_reading', ?1)",
+        [acc.len().to_string()],
+    )?;
+    Ok(acc.len() as u64)
+}
+
+fn format_reading_mix(conn: &Connection, ch: &str, s: &mut String) -> Result<()> {
+    let rows = conn
+        .prepare_cached(
+            "SELECT kana, score, best_spelling, best_reading FROM kanji_reading
+             WHERE ch = ?1 ORDER BY score DESC, kana",
+        )?
+        .query_map([ch], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    s.push_str("\n  Reading mix (estimate: JPDB-rank-weighted furigana-aligned dictionary words, not character usage):");
+    if rows.is_empty() {
+        s.push_str(" Unknown — no ranked word aligns a reading to it");
+        return Ok(());
+    }
+    let total: f64 = rows.iter().map(|r| r.1).sum();
+    let mut rare = Vec::new();
+    for (kana, score, sp, rd) in &rows {
+        let share = score / total;
+        if share >= MAJOR_SHARE {
+            write!(s, "\n    ~{:.0}% {kana}  e.g. {sp}【{rd}】", share * 100.0)?;
+        } else {
+            rare.push(kana.as_str());
+        }
+    }
+    if !rare.is_empty() {
+        write!(s, "\n    Rare: {}", rare.join("・"))?;
+    }
+    Ok(())
+}
+
 /// JPDB-ranked spellings containing `?1` that the lexicon can also look up (a `form`
 /// row exists). Stable order: rank, spelling, reading.
 const VOCAB_SQL: &str = "
@@ -486,9 +610,7 @@ pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
         )?,
         None => s.push_str("Unknown — no ranked JPDB spelling contains it"),
     }
-    s.push_str(
-        "\n  Reading frequency shares: unavailable (installed data has no per-reading counts)",
-    );
+    format_reading_mix(conn, &key, &mut s)?;
 
     s.push_str("\nComponents (KanjiVG):");
     // Only literal immediate children of the root; nested groups and children of
@@ -667,6 +789,7 @@ mod tests {
         conn.execute_batch(LEXICON_FIXTURE).unwrap();
         conn.execute_batch(SCHEMA).unwrap();
         import_study_freq(&conn).unwrap();
+        import_reading_mix(&conn, &json!([])).unwrap();
         let bank = json!([["待", "タイ", "ま.つ -ま.ち", "jouyou", ["wait", "depend on"],
             {"freq": "391", "grade": "3", "jlpt": "3", "strokes": "9", "skip": "1-3-6"}],
             ["寺", "ジ", "てら", "jouyou", ["Buddhist temple"], {}]]);
@@ -689,7 +812,7 @@ mod tests {
   Meanings: wait; depend on
   strokes 9 · grade 3 · old JLPT N3 · KANJIDIC newspaper rank 391 · jouyou
   Study frequency (local proxy from JPDB word ranks, not counts): very common (top 500) — #1 of 5 glyphs, from 5 ranked spellings
-  Reading frequency shares: unavailable (installed data has no per-reading counts)
+  Reading mix (estimate: JPDB-rank-weighted furigana-aligned dictionary words, not character usage): Unknown — no ranked word aligns a reading to it
 Components (KanjiVG):
   彳
   寺  Buddhist temple
@@ -812,6 +935,7 @@ Vocabulary by JPDB rank (4 of 4):
         conn.execute_batch(LEXICON_FIXTURE).unwrap();
         conn.execute_batch(SCHEMA).unwrap();
         import_study_freq(&conn).unwrap();
+        import_reading_mix(&conn, &json!([])).unwrap();
         let bank = json!([
             ["小", "", "", "", ["little", "small"], {}],
             ["少", "", "", "", ["few"], {}],
@@ -854,6 +978,7 @@ Vocabulary by JPDB rank (4 of 4):
         )
         .unwrap();
         assert_eq!(import_study_freq(&conn).unwrap(), 3);
+        import_reading_mix(&conn, &json!([])).unwrap();
         let rows: Vec<(String, f64, i64, i64, i64)> = conn
             .prepare("SELECT ch, score, spellings, best_rank, score_rank FROM kanji_freq ORDER BY score_rank")
             .unwrap()
@@ -889,6 +1014,69 @@ Vocabulary by JPDB rank (4 of 4):
         assert!(
             card.contains("not counts): Unknown — no ranked JPDB spelling contains it"),
             "{card}"
+        );
+    }
+
+    #[test]
+    fn reading_mix_alignment_dedup_threshold_and_unknown() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(LEXICON_FIXTURE).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        import_study_freq(&conn).unwrap();
+        // まち's raw share is just under 2% but rounds to 2%: it must stay Rare.
+        conn.execute_batch(
+            "DELETE FROM jpdb_rank;
+             INSERT INTO jpdb_rank VALUES ('待つ', 'まつ', 100), ('待て', 'まて', 100),
+               ('期待', 'きたい', 300), ('招待', 'しょうたい', 300), ('待ち人', 'まちびと', 3545),
+               ('待合', 'まちあい', 1000000), ('待待', 'まま', 500);",
+        )
+        .unwrap();
+        let rows = json!([
+            // 待つ appears twice (as if from two senses/sequences): one vote.
+            {"text": "待つ", "reading": "まつ", "furigana": [{"ruby": "待", "rt": "ま"}, {"ruby": "つ"}]},
+            {"text": "待つ", "reading": "まつ", "furigana": [{"ruby": "待", "rt": "ま"}, {"ruby": "つ"}]},
+            // Same rank as 待つ; ties go to the lower (spelling, reading), so 待つ stays.
+            {"text": "待て", "reading": "まて", "furigana": [{"ruby": "待", "rt": "ま"}, {"ruby": "て"}]},
+            {"text": "期待", "reading": "きたい", "furigana": [{"ruby": "期", "rt": "き"}, {"ruby": "待", "rt": "たい"}]},
+            // Multi-character span: no evidence for 招 or 待.
+            {"text": "招待", "reading": "しょうたい", "furigana": [{"ruby": "招待", "rt": "しょうたい"}]},
+            {"text": "待ち人", "reading": "まちびと", "furigana": [{"ruby": "待", "rt": "まち"}, {"ruby": "人", "rt": "びと"}]},
+            // Unaligned glyph (no rt) and an unranked pair: skipped.
+            {"text": "待合", "reading": "まちあい", "furigana": [{"ruby": "待"}, {"ruby": "合", "rt": "あい"}]},
+            {"text": "待機", "reading": "たいき", "furigana": [{"ruby": "待", "rt": "たい"}, {"ruby": "機", "rt": "き"}]},
+            // Same glyph twice with the same kana in one pair: one vote.
+            {"text": "待待", "reading": "まま", "furigana": [{"ruby": "待", "rt": "ま"}, {"ruby": "待", "rt": "ま"}]}
+        ]);
+        import_reading_mix(&conn, &rows).unwrap();
+        let pairs: i64 = conn
+            .query_row(
+                "SELECT pairs FROM kanji_reading WHERE ch = '待' AND kana = 'ま'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pairs, 3, "待つ, 待て, 待待 once each");
+        let none: i64 = conn
+            .query_row("SELECT count(*) FROM kanji_reading WHERE ch = '招' OR kana IN ('しょうたい', 'まちあい')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(none, 0);
+        let mut s = String::new();
+        format_reading_mix(&conn, "待", &mut s).unwrap();
+        // ま = 2/200 + 1/600, たい = 1/400, まち = 1/3645 (raw ≈1.9%).
+        let (ma, tai, machi) = (2.0 / 200.0 + 1.0 / 600.0, 1.0 / 400.0, 1.0 / 3645.0);
+        let total = ma + tai + machi;
+        assert!(machi / total < MAJOR_SHARE && (machi / total * 100.0).round() == 2.0);
+        let want = format!(
+            "\n    ~{:.0}% ま  e.g. 待つ【まつ】\n    ~{:.0}% たい  e.g. 期待【きたい】\n    Rare: まち",
+            ma / total * 100.0,
+            tai / total * 100.0
+        );
+        assert!(s.ends_with(&want), "{s}\nwant {want}");
+        let mut s = String::new();
+        format_reading_mix(&conn, "寺", &mut s).unwrap();
+        assert!(
+            s.ends_with(": Unknown — no ranked word aligns a reading to it"),
+            "{s}"
         );
     }
 }

@@ -13,7 +13,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: &str = "4";
+pub const SCHEMA_VERSION: &str = "5";
 pub const JMDICT_ZIP: &str = "JMdict_english.zip";
 pub const JPDB_ZIP: &str = "JPDB_v2.2_Frequency_2024-10-13.zip";
 pub const FURIGANA_ZIP: &str = "JmdictFurigana.json.zip";
@@ -323,7 +323,7 @@ fn import_jpdb(tx: &Connection, src: &mut Source, st: &mut ImportStats) -> Resul
     Ok(())
 }
 
-fn import_furigana(tx: &Connection, src: &mut Source, st: &mut ImportStats) -> Result<()> {
+fn import_furigana(tx: &Connection, src: &mut Source, st: &mut ImportStats) -> Result<Value> {
     let rows = read_json(src, "JmdictFurigana.json")?;
     let mut ins = tx.prepare("INSERT INTO furigana (spelling, reading, ruby) VALUES (?1, ?2, ?3)")?;
     for row in rows.as_array().ok_or_else(|| anyhow!("furigana is not an array"))? {
@@ -337,7 +337,7 @@ fn import_furigana(tx: &Connection, src: &mut Source, st: &mut ImportStats) -> R
             .with_context(|| format!("furigana {text}/{reading}"))?;
         st.furigana += 1;
     }
-    Ok(())
+    Ok(rows)
 }
 
 fn build(path: &Path, sources: &Path) -> Result<ImportStats> {
@@ -359,7 +359,9 @@ fn build(path: &Path, sources: &Path) -> Result<ImportStats> {
     kanji::import(&tx, sources)?;
     import_jpdb(&tx, &mut jp, &mut st)?;
     kanji::import_study_freq(&tx)?;
-    import_furigana(&tx, &mut fu, &mut st)?;
+    let furigana = import_furigana(&tx, &mut fu, &mut st)?;
+    kanji::import_reading_mix(&tx, &furigana)?;
+    drop(furigana);
     tx.execute_batch(
         "CREATE UNIQUE INDEX form_key ON form (spelling, reading, seq);
          CREATE INDEX form_reading ON form (reading);",

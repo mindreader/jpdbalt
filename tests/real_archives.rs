@@ -149,6 +149,13 @@ fn real_archives_import_and_exact_lookup() {
     assert!(card('侍').contains("moderate (1,001–2,000) — #1622 of 5531 glyphs"));
     assert!(card('侍').contains("KANJIDIC newspaper rank 1939"));
     assert!(card('扌').contains("not counts): Unknown"));
+    // Reading mix for 待: ま/たい major; まち (raw 1.92%) stays Rare.
+    let mix = card('待');
+    let mix = &mix[mix.find("Reading mix").unwrap()..mix.find("\nComponents").unwrap()];
+    assert!(mix.ends_with(
+        "\n    ~66% ま  e.g. 待つ【まつ】\n    ~32% たい  e.g. 期待【きたい】\n    Rare: まち・まつ・だい"
+    ), "{mix}");
+    assert!(card('扌').contains("not character usage): Unknown"));
 
     // Literal KanjiVG membership of 小: 126 hosts, direct beats nested, ranked first.
     let t = std::time::Instant::now();
