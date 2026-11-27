@@ -300,12 +300,15 @@ fn import_kanjivg(conn: &Connection, input: impl BufRead) -> Result<(u64, u64)> 
 struct Group {
     depth: i64,
     element: Option<String>,
-    original: Option<String>,
-    position: Option<String>,
-    radical: Option<String>,
-    phon: Option<String>,
-    part: Option<String>,
-    variant: bool,
+    /// KANJIDIC meanings JSON for exactly `element`; no `kvg:original` fallback.
+    meanings: Option<String>,
+}
+
+/// Provisional keyword: the first KANJIDIC meaning of the exact glyph, if any.
+fn first_meaning(meanings: &str) -> Result<Option<String>> {
+    Ok(serde_json::from_str::<Vec<String>>(meanings)?
+        .into_iter()
+        .next())
 }
 
 /// Formats the kanji card for `ch`, or None when neither KANJIDIC nor KanjiVG has it.
@@ -331,19 +334,15 @@ pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
         .optional()?;
     let groups = conn
         .prepare_cached(
-            "SELECT depth, element, original, position, radical, phon, part, variant
-             FROM kanjivg_group WHERE ch = ?1 ORDER BY ord",
+            "SELECT g.depth, g.element, k.meanings
+             FROM kanjivg_group g LEFT JOIN kanji k ON k.ch = g.element
+             WHERE g.ch = ?1 ORDER BY g.ord",
         )?
         .query_map([&key], |r| {
             Ok(Group {
                 depth: r.get(0)?,
                 element: r.get(1)?,
-                original: r.get(2)?,
-                position: r.get(3)?,
-                radical: r.get(4)?,
-                phon: r.get(5)?,
-                part: r.get(6)?,
-                variant: r.get(7)?,
+                meanings: r.get(2)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -354,6 +353,9 @@ pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
     let mut s = format!("{ch}  U+{:04X}", ch as u32);
     match &kd {
         Some((on, kun, tags, meanings, strokes, grade, jlpt, freq)) => {
+            if let Some(k) = first_meaning(meanings)? {
+                write!(s, "\n  Keyword (provisional): {k}")?;
+            }
             let meanings: Vec<String> = serde_json::from_str(meanings)?;
             let dash = |v: &str| {
                 if v.is_empty() {
@@ -406,35 +408,16 @@ pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
         s.push_str(" none recorded");
     } else {
         for (g, el) in direct {
-            let mut line = format!("\n  {el}");
-            let mut notes = Vec::new();
-            if let Some(o) = &g.original {
-                if o != el {
-                    notes.push(format!("form of {o}"));
-                }
-            } else if g.variant {
-                notes.push("variant form".into());
+            write!(s, "\n  {el}")?;
+            if let Some(m) = g
+                .meanings
+                .as_deref()
+                .map(first_meaning)
+                .transpose()?
+                .flatten()
+            {
+                write!(s, "  {m}")?;
             }
-            if let Some(p) = &g.position {
-                notes.push(p.clone());
-            }
-            if let Some(p) = &g.part {
-                notes.push(format!("part {p}"));
-            }
-            if let Some(r) = &g.radical {
-                notes.push(format!("radical ({r})"));
-            }
-            if let Some(p) = &g.phon {
-                notes.push(if p == el {
-                    "phonetic".into()
-                } else {
-                    format!("phonetic {p}")
-                });
-            }
-            if !notes.is_empty() {
-                write!(line, "  [{}]", notes.join(", "))?;
-            }
-            s.push_str(&line);
         }
     }
 
@@ -590,8 +573,9 @@ mod tests {
         conn.execute_batch(LEXICON_FIXTURE).unwrap();
         conn.execute_batch(SCHEMA).unwrap();
         let bank = json!([["待", "タイ", "ま.つ -ま.ち", "jouyou", ["wait", "depend on"],
-            {"freq": "391", "grade": "3", "jlpt": "3", "strokes": "9", "skip": "1-3-6"}]]);
-        assert_eq!(import_kanjidic_bank(&conn, &bank).unwrap(), 1);
+            {"freq": "391", "grade": "3", "jlpt": "3", "strokes": "9", "skip": "1-3-6"}],
+            ["寺", "ジ", "てら", "jouyou", ["Buddhist temple"], {}]]);
+        assert_eq!(import_kanjidic_bank(&conn, &bank).unwrap(), 2);
         assert_eq!(
             import_kanjivg(&conn, KANJIVG_FIXTURE.as_bytes()).unwrap(),
             (3, 11)
@@ -604,14 +588,15 @@ mod tests {
         let conn = fixture_db();
         let card = lookup(&conn, '待').unwrap().unwrap();
         let expected = "待  U+5F85
+  Keyword (provisional): wait
   On:  タイ
   Kun: ま.つ -ま.ち
   Meanings: wait; depend on
   strokes 9 · grade 3 · old JLPT N3 · KANJIDIC newspaper rank 391 · jouyou
   Reading frequency shares: unavailable (installed data has no per-reading counts)
 Components (KanjiVG):
-  彳  [left, radical (general)]
-  寺  [right, phonetic]
+  彳
+  寺  Buddhist temple
 Vocabulary by JPDB rank (4 of 4):
   1. 待つ【まつ】 rank 102 — to wait
   2. 期待【きたい】 rank 428 — expectation
@@ -625,6 +610,7 @@ Vocabulary by JPDB rank (4 of 4):
         let conn = fixture_db();
         let card = lookup(&conn, '間').unwrap().unwrap();
         assert!(card.contains("(not in KANJIDIC)"), "{card}");
+        assert!(!card.contains("Keyword"), "{card}");
         assert!(
             card.contains("Components (KanjiVG):\n  日\nVocabulary"),
             "{card}"
@@ -721,6 +707,39 @@ Vocabulary by JPDB rank (4 of 4):
         assert!(
             used_in(&conn, '京').unwrap().is_empty(),
             "roots are not components"
+        );
+    }
+
+    #[test]
+    fn component_meanings_use_exact_glyph_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(LEXICON_FIXTURE).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let bank = json!([
+            ["小", "", "", "", ["little", "small"], {}],
+            ["少", "", "", "", ["few"], {}],
+            ["光", "", "", "", ["ray"], {}]
+        ]);
+        import_kanjidic_bank(&conn, &bank).unwrap();
+        import_kanjivg(&conn, USED_IN_FIXTURE.as_bytes()).unwrap();
+        let card = lookup(&conn, '少').unwrap().unwrap();
+        assert!(card.contains("\n  Keyword (provisional): few\n"), "{card}");
+        assert!(
+            card.contains("Components (KanjiVG):\n  小  little\n  丿\nVocabulary"),
+            "{card}"
+        );
+        // ⺌ has kvg:original="小" but no KANJIDIC row of its own: shown bare.
+        let card = lookup(&conn, '光').unwrap().unwrap();
+        assert!(
+            card.contains("Components (KanjiVG):\n  ⺌\n  儿\nVocabulary"),
+            "{card}"
+        );
+        assert!(!card.contains("little"), "{card}");
+        // In KanjiVG but not KANJIDIC: no keyword line.
+        let card = lookup(&conn, '尖').unwrap().unwrap();
+        assert!(
+            !card.contains("Keyword") && card.contains("\n  小  little\n  大\n"),
+            "{card}"
         );
     }
 }
