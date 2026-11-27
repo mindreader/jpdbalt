@@ -1,6 +1,7 @@
 //! Rebuildable local lexicon: imports pinned Yomitan-format archives into SQLite
 //! and answers exact spelling (+ optional reading) lookups.
 
+pub mod kanji;
 pub mod meaning;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -355,6 +356,7 @@ fn build(path: &Path, sources: &Path) -> Result<ImportStats> {
     tx.execute_batch(SCHEMA)?;
     import_jmdict(&tx, &mut jm, &mut st)?;
     meaning::import(&tx)?;
+    kanji::import(&tx, sources)?;
     import_jpdb(&tx, &mut jp, &mut st)?;
     import_furigana(&tx, &mut fu, &mut st)?;
     tx.execute_batch(

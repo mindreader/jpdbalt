@@ -380,7 +380,7 @@ pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
                 facts.push(format!("old JLPT N{v}"));
             }
             match freq {
-                Some(v) => facts.push(format!("KANJIDIC newspaper rank {v}/2500")),
+                Some(v) => facts.push(format!("KANJIDIC newspaper rank {v}")),
                 None => facts.push("no KANJIDIC newspaper rank".into()),
             }
             if !tags.is_empty() {
@@ -541,7 +541,7 @@ mod tests {
   On:  タイ
   Kun: ま.つ -ま.ち
   Meanings: wait; depend on
-  strokes 9 · grade 3 · old JLPT N3 · KANJIDIC newspaper rank 391/2500 · jouyou
+  strokes 9 · grade 3 · old JLPT N3 · KANJIDIC newspaper rank 391 · jouyou
   Reading frequency shares: unavailable (installed data has no per-reading counts)
 Components (KanjiVG):
   彳  [left, radical (general)]
