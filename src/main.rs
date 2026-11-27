@@ -143,6 +143,10 @@ fn run() -> Result<ExitCode> {
                 }
             };
             println!("{}", jpdbalt::format_entry(selected));
+            let shares = jpdbalt::shares::spelling_shares(&conn, selected.seq, &selected.reading)?;
+            if !shares.is_empty() {
+                println!("\n{}", jpdbalt::shares::format_shares(&shares));
+            }
             if vocabulary {
                 let vocab = jpdbalt::vocabulary(&conn, &selected.spelling, &selected.reading)?;
                 println!("\nVocabulary containing {}【{}】: {}", selected.spelling, selected.reading, vocab.len());

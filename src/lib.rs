@@ -3,6 +3,7 @@
 
 pub mod kanji;
 pub mod meaning;
+pub mod shares;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -13,7 +14,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: &str = "5";
+pub const SCHEMA_VERSION: &str = "6";
 pub const JMDICT_ZIP: &str = "JMdict_english.zip";
 pub const JPDB_ZIP: &str = "JPDB_v2.2_Frequency_2024-10-13.zip";
 pub const FURIGANA_ZIP: &str = "JmdictFurigana.json.zip";
@@ -239,6 +240,9 @@ fn import_jmdict(tx: &Connection, src: &mut Source, st: &mut ImportStats) -> Res
     let mut ins_form = tx.prepare("INSERT INTO form (id, seq, spelling, reading) VALUES (?1, ?2, ?3, ?4)")?;
     let mut ins_sense =
         tx.prepare("INSERT INTO sense (form_id, sense_no, tags, glosses) VALUES (?1, ?2, ?3, ?4)")?;
+    // Rare-kana flags (`r` term tag) feed the spelling-share import; temp, dropped there.
+    tx.execute_batch("CREATE TEMP TABLE form_term_tags (form_id INTEGER PRIMARY KEY, rare_kana INTEGER NOT NULL)")?;
+    let mut ins_tags = tx.prepare("INSERT INTO form_term_tags VALUES (?1, ?2)")?;
     for bank in banks {
         let rows = read_json(src, &bank)?;
         let rows = rows.as_array().ok_or_else(|| anyhow!("{bank} is not an array"))?;
@@ -259,6 +263,8 @@ fn import_jmdict(tx: &Connection, src: &mut Source, st: &mut ImportStats) -> Res
                 None => {
                     let id = form_ids.len() as i64 + 1;
                     ins_form.execute(params![id, seq, spelling, reading])?;
+                    let rare_kana = r[7].as_str().unwrap_or("").split(' ').any(|t| t == "r");
+                    ins_tags.execute(params![id, rare_kana])?;
                     form_ids.insert(key, id);
                     id
                 }
@@ -285,18 +291,26 @@ fn import_jmdict(tx: &Connection, src: &mut Source, st: &mut ImportStats) -> Res
 fn import_jpdb(tx: &Connection, src: &mut Source, st: &mut ImportStats) -> Result<()> {
     let banks = members_with_prefix(src, "term_meta_bank_");
     ensure!(!banks.is_empty(), "{} has no term meta banks", src.name);
-    tx.execute_batch("CREATE TEMP TABLE jpdb_raw (spelling TEXT NOT NULL, reading TEXT NOT NULL, rank INTEGER NOT NULL)")?;
+    tx.execute_batch(
+        "CREATE TEMP TABLE jpdb_raw (spelling TEXT NOT NULL, reading TEXT NOT NULL, rank INTEGER NOT NULL);
+         CREATE TEMP TABLE jpdb_readingless (spelling TEXT NOT NULL, rank INTEGER NOT NULL);",
+    )?;
     {
         let mut ins = tx.prepare("INSERT INTO jpdb_raw VALUES (?1, ?2, ?3)")?;
+        let mut ins_readingless = tx.prepare("INSERT INTO jpdb_readingless VALUES (?1, ?2)")?;
         for bank in banks {
             let rows = read_json(src, &bank)?;
             for row in rows.as_array().ok_or_else(|| anyhow!("{bank} is not an array"))? {
                 let r = row.as_array().filter(|r| r.len() == 3).ok_or_else(|| anyhow!("bad row in {bank}"))?;
                 ensure!(r[1] == "freq", "non-freq row in {bank}");
                 let term = r[0].as_str().ok_or_else(|| anyhow!("bad term in {bank}"))?;
-                // Reading-less ranks cannot be tied to one JMdict reading; leave them out.
+                // Reading-less ranks never enter `jpdb_rank`; only the conservative
+                // kana attribution in `shares::import` may use them.
                 let Some(reading) = r[2].get("reading").and_then(Value::as_str) else {
                     st.jpdb_readingless_rows += 1;
+                    if let Some(rank) = r[2].get("value").and_then(Value::as_i64) {
+                        ins_readingless.execute(params![term, rank])?;
+                    }
                     continue;
                 };
                 let rank = r[2]
@@ -358,6 +372,7 @@ fn build(path: &Path, sources: &Path) -> Result<ImportStats> {
     meaning::import(&tx)?;
     kanji::import(&tx, sources)?;
     import_jpdb(&tx, &mut jp, &mut st)?;
+    shares::import(&tx)?;
     kanji::import_study_freq(&tx)?;
     let furigana = import_furigana(&tx, &mut fu, &mut st)?;
     kanji::import_reading_mix(&tx, &furigana)?;

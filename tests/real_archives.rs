@@ -87,6 +87,27 @@ fn real_archives_import_and_exact_lookup() {
     for s in ["着く", "付く"] {
         assert!(kana.iter().any(|x| x.spelling == s), "{s} missing");
     }
+    // Spelling shares: 侍/さむらい with reading-less kana ranks; 士/し (3773) is another word.
+    let sh = jpdbalt::shares::spelling_shares(&conn, 1314780, "さむらい").unwrap();
+    let got: Vec<_> = sh.iter().map(|x| (x.spelling.as_str(), x.rank, x.percent.map(|p| p.round() as i64))).collect();
+    assert_eq!(
+        got,
+        [
+            ("侍", Some(8648), Some(61)),
+            ("サムライ", Some(23992), Some(22)),
+            ("さむらい", Some(38500), Some(14)),
+            ("士", Some(146901), Some(4))
+        ]
+    );
+    // いる has reading-less ranks 18 and 701 and several いる sequences: never attributed.
+    let n: i64 = conn
+        .query_row("SELECT count(*) FROM spelling_rank WHERE spelling IN ('いる', 'イル')", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+    assert!(jpdbalt::shares::spelling_shares(&conn, 1577980, "いる").unwrap().is_empty());
+    // Only one attributable ranked spelling (学校/がっこう): no comparison.
+    assert!(jpdbalt::shares::spelling_shares(&conn, 1206730, "がっこう").unwrap().is_empty());
+
     // Vocabulary for 付く/つく: aligned つく compounds only, ranked, no self, no 着く.
     let v = jpdbalt::vocabulary(&conn, "付く", "つく").unwrap();
     let pos = |s: &str| v.iter().position(|x| x.spelling == s);
