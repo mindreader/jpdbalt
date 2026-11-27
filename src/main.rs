@@ -1,0 +1,69 @@
+use anyhow::{bail, Result};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+const USAGE: &str = "usage:
+  jpdbalt import --sources DIR --db PATH
+  jpdbalt lookup --db PATH [--reading READING] SPELLING";
+
+fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
+    match args.next() {
+        Some(v) => Ok(v),
+        None => bail!("{flag} needs a value\n{USAGE}"),
+    }
+}
+
+fn run() -> Result<ExitCode> {
+    let mut args = std::env::args().skip(1);
+    let cmd = args.next().unwrap_or_default();
+    let (mut sources, mut db, mut reading, mut word) = (None, None, None, None);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--sources" => sources = Some(PathBuf::from(take_value(&mut args, &a)?)),
+            "--db" => db = Some(PathBuf::from(take_value(&mut args, &a)?)),
+            "--reading" => reading = Some(take_value(&mut args, &a)?),
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            _ if a.starts_with("--") => bail!("unknown option {a}\n{USAGE}"),
+            _ if word.is_none() => word = Some(a),
+            _ => bail!("unexpected argument {a}\n{USAGE}"),
+        }
+    }
+    let Some(db) = db else { bail!("--db is required\n{USAGE}") };
+    match cmd.as_str() {
+        "import" => {
+            let Some(sources) = sources else { bail!("--sources is required\n{USAGE}") };
+            let t = Instant::now();
+            let st = jpdbalt::import(&sources, &db)?;
+            eprintln!("built {} in {:.2?}: {st:?}", db.display(), t.elapsed());
+            Ok(ExitCode::SUCCESS)
+        }
+        "lookup" => {
+            let Some(word) = word else { bail!("SPELLING is required\n{USAGE}") };
+            let conn = jpdbalt::open_readonly(&db)?;
+            let entries = jpdbalt::lookup(&conn, &word, reading.as_deref())?;
+            if entries.is_empty() {
+                eprintln!("no exact entry for {word}");
+                return Ok(ExitCode::from(1));
+            }
+            for e in &entries {
+                println!("{}", jpdbalt::format_entry(e));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => bail!("unknown command {cmd:?}\n{USAGE}"),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}
