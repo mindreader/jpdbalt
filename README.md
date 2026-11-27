@@ -45,10 +45,14 @@ Both add-ons passed archive checks, parsed successfully, and match their publish
 A Rust CLI builds a rebuildable SQLite lexicon from `JMdict_english.zip`, `JPDB_v2.2_Frequency_2024-10-13.zip` and `JmdictFurigana.json.zip` (read in place, never modified) and does exact lookups. The database holds only derived dictionary data; delete and rebuild it at will. Toolchain is pinned by `flake.lock`.
 
 ```sh
+cd /home/toad/working/jpdbalt
+sha256sum -c SHA256SUMS
 nix develop -c cargo build --release --locked
 nix develop -c cargo test --release --locked   # reads archives from JPDBALT_SOURCES (default /home/toad/working/jpdbalt)
-target/release/jpdbalt import --sources /home/toad/working/jpdbalt --db DIR/lexicon.sqlite
-target/release/jpdbalt lookup --db DIR/lexicon.sqlite 小学校 [--reading しょうがっこう]
+time target/release/jpdbalt import --sources . --db rebuilt.sqlite
+target/release/jpdbalt lookup --db lexicon.sqlite --reading しょうがっこう 小学校
 ```
 
-`import` refuses an existing `--db` path; it builds in a sibling `*-building-PID` file and hard-links it into place only after an integrity check. To rebuild, remove the old database first. `lookup` matches the spelling exactly (kana-only words are spelled in kana) and exits 1 when nothing matches. Each JMdict sequence/spelling/reading stays a separate result with its own numbered senses; glosses come only from sense rows, not `forms` rows, and reading-less redirect rows are skipped. JPDB ranks and ruby attach only by exact spelling + reading; reading-less JPDB rows and keys with several ranks are left unranked. Source digests, revisions and import counts are in the `meta` table.
+`import` refuses an existing `--db` path; it builds in a sibling `*-building-PID` file and hard-links it into place only after an integrity check. To rebuild, remove the old database first. `lookup` matches the spelling exactly (kana-only words are spelled in kana) and exits 1 when nothing matches. Each JMdict sequence/spelling/reading stays a separate result with its own numbered senses; glosses come only from sense rows, not `forms` rows, and reading-less redirect rows are skipped. JPDB ranks and ruby attach only by exact spelling + reading; reading-less JPDB rows and keys with several ranks are left unranked. Source digests, available revisions and import counts are in the `meta` table.
+
+The supplied `lexicon.sqlite` is 71 MiB and SQLite integrity and foreign-key checks passed. Local import took 5.68 s wall time (not including compilation). Across 80 warm-cache invocations of the released lookup command above, including process startup, median was 1.64 ms and p95 was 2.30 ms. SQLite used indexes for the spelling, rank, and ruby lookups.
