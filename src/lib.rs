@@ -1,6 +1,8 @@
 //! Rebuildable local lexicon: imports pinned Yomitan-format archives into SQLite
 //! and answers exact spelling (+ optional reading) lookups.
 
+pub mod meaning;
+
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
@@ -10,7 +12,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: &str = "2";
+pub const SCHEMA_VERSION: &str = "3";
 pub const JMDICT_ZIP: &str = "JMdict_english.zip";
 pub const JPDB_ZIP: &str = "JPDB_v2.2_Frequency_2024-10-13.zip";
 pub const FURIGANA_ZIP: &str = "JmdictFurigana.json.zip";
@@ -352,6 +354,7 @@ fn build(path: &Path, sources: &Path) -> Result<ImportStats> {
     let tx = conn.transaction()?;
     tx.execute_batch(SCHEMA)?;
     import_jmdict(&tx, &mut jm, &mut st)?;
+    meaning::import(&tx)?;
     import_jpdb(&tx, &mut jp, &mut st)?;
     import_furigana(&tx, &mut fu, &mut st)?;
     tx.execute_batch(

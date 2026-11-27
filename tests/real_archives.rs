@@ -111,12 +111,37 @@ fn real_archives_import_and_exact_lookup() {
     keys.dedup();
     assert_eq!(keys.len(), n);
 
+    // English meanings: whole-token, case-insensitive; exact gloss bases first.
+    let w = jpdbalt::meaning::search(&conn, "wait", None).unwrap();
+    assert_eq!((w[0].spelling.as_str(), w[0].reading.as_str(), w[0].jpdb_rank), ("待つ", "まつ", Some(102)));
+    let top: Vec<_> = w.iter().take(3).map(|e| e.spelling.as_str()).collect();
+    assert_eq!(top, ["待つ", "待ち構える", "俟つ"]);
+    assert_eq!(jpdbalt::meaning::search(&conn, "WAIT", None).unwrap(), w);
+    for e in &w {
+        let all: Vec<_> = e.senses.iter().flat_map(|s| s.glosses.iter()).map(|g| g.to_lowercase()).collect();
+        assert!(all.iter().any(|g| g.split(|c: char| !c.is_alphanumeric()).any(|t| t == "wait")), "{e:?}");
+    }
+    assert!(!w.iter().any(|e| e.senses.iter().flat_map(|s| s.glosses.iter()).all(|g| !g.to_lowercase().contains("wait"))));
+    let waiter = jpdbalt::meaning::search(&conn, "waiter", None).unwrap();
+    assert!(!waiter.is_empty() && waiter.iter().all(|e| !w.contains(e)), "wait must not match waiter");
+    let p = jpdbalt::meaning::search(&conn, "wait for", None).unwrap();
+    assert!(p.iter().any(|e| e.spelling == "待ち受ける") && p.len() < w.len());
+    let r = jpdbalt::meaning::search(&conn, "wait", Some("まつ")).unwrap();
+    assert!(!r.is_empty() && r.iter().all(|e| e.reading == "まつ"));
+    assert!(jpdbalt::meaning::search(&conn, "zzzqqq", None).unwrap().is_empty());
+
     // --reading filters both branches exactly.
     let e = jpdbalt::lookup(&conn, "いる", Some("おる")).unwrap();
     assert!(e.is_empty(), "{e:?}");
     let e = jpdbalt::lookup(&conn, "居る", Some("おる")).unwrap();
     assert!(!e.is_empty() && e.iter().all(|x| x.reading == "おる"));
 
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", jpdbalt::meaning::MATCH_SQL)).unwrap();
+    let plan: Vec<String> = stmt.query_map(["\"wait\""], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+    eprintln!("{plan:?}");
+    assert!(plan.iter().any(|p| p.contains("VIRTUAL TABLE INDEX")), "{plan:?}");
+    assert!(plan.iter().any(|p| p.contains("SEARCH g USING INTEGER PRIMARY KEY")), "{plan:?}");
+    drop(stmt);
     let lookup_params = rusqlite::params!["小学校", "しょうがっこう"];
     for (sql, params) in [(jpdbalt::LOOKUP_SQL, lookup_params), (jpdbalt::SENSE_SQL, rusqlite::params![1])] {
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();

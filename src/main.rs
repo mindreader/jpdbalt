@@ -5,7 +5,18 @@ use std::time::Instant;
 
 const USAGE: &str = "usage:
   jpdbalt import --sources DIR --db PATH
-  jpdbalt lookup --db PATH [--reading READING] [--pick N] [--vocabulary] SPELLING_OR_READING";
+  jpdbalt lookup --db PATH [--reading READING] [--pick N] [--vocabulary | --meaning] QUERY
+  jpdbalt lookup --db PATH --kanji CHARACTER";
+
+/// CJK ideograph blocks (unified, extensions, compatibility), for the kanji-card fallback.
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{323AF}')
+}
+
+fn single_char(s: &str) -> Option<char> {
+    let mut it = s.chars();
+    it.next().filter(|_| it.next().is_none())
+}
 
 fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
     match args.next() {
@@ -18,7 +29,7 @@ fn run() -> Result<ExitCode> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_default();
     let (mut sources, mut db, mut reading, mut word, mut pick) = (None, None, None, None, None);
-    let mut vocabulary = false;
+    let (mut vocabulary, mut meaning, mut kanji) = (false, false, false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--sources" => sources = Some(PathBuf::from(take_value(&mut args, &a)?)),
@@ -29,6 +40,8 @@ fn run() -> Result<ExitCode> {
                 _ => bail!("--pick needs a positive number\n{USAGE}"),
             },
             "--vocabulary" => vocabulary = true,
+            "--meaning" => meaning = true,
+            "--kanji" => kanji = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(ExitCode::SUCCESS);
@@ -50,7 +63,42 @@ fn run() -> Result<ExitCode> {
         "lookup" => {
             let Some(word) = word else { bail!("SPELLING_OR_READING is required\n{USAGE}") };
             let conn = jpdbalt::open_readonly(&db)?;
-            let entries = jpdbalt::lookup(&conn, &jpdbalt::normalize_query(&word), reading.as_deref())?;
+            if [vocabulary, meaning, kanji].iter().filter(|&&f| f).count() > 1 {
+                bail!("--vocabulary, --meaning and --kanji are mutually exclusive\n{USAGE}");
+            }
+            if kanji {
+                if reading.is_some() || pick.is_some() {
+                    bail!("--kanji does not take --reading or --pick\n{USAGE}");
+                }
+                let Some(ch) = single_char(&word) else { bail!("--kanji needs a single character, got {word:?}") };
+                return match jpdbalt::kanji::lookup(&conn, ch)? {
+                    Some(card) => {
+                        println!("{card}");
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    None => {
+                        eprintln!("no kanji card for {ch}");
+                        Ok(ExitCode::from(1))
+                    }
+                };
+            }
+            // Word-first: exact spelling/reading (romaji converted); only on a miss fall
+            // back to a kanji card for a lone Han character, then to English meanings.
+            let entries = if meaning {
+                jpdbalt::meaning::search(&conn, &word, reading.as_deref())?
+            } else {
+                let mut entries = jpdbalt::lookup(&conn, &jpdbalt::normalize_query(&word), reading.as_deref())?;
+                if entries.is_empty() && !vocabulary {
+                    if let Some(ch) = single_char(&word).filter(|&c| is_han(c) && reading.is_none() && pick.is_none()) {
+                        if let Some(card) = jpdbalt::kanji::lookup(&conn, ch)? {
+                            println!("{card}");
+                            return Ok(ExitCode::SUCCESS);
+                        }
+                    }
+                    entries = jpdbalt::meaning::search(&conn, &word, reading.as_deref())?;
+                }
+                entries
+            };
             if entries.is_empty() {
                 eprintln!("no exact entry for {word}");
                 return Ok(ExitCode::from(1));
