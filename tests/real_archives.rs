@@ -145,10 +145,10 @@ fn real_archives_import_and_exact_lookup() {
 
     // Study-frequency proxy: global score ranks and fixed bands.
     let card = |c| jpdbalt::kanji::lookup(&conn, c).unwrap().unwrap();
-    assert!(card('士').contains("very common (top 500) — #326 of 5531 glyphs, from 351 ranked spellings"));
-    assert!(card('侍').contains("moderate (1,001–2,000) — #1622 of 5531 glyphs"));
+    assert!(card('士').contains("\n  Estimated frequency: very common (#326)\n"));
+    assert!(card('侍').contains("\n  Estimated frequency: moderate (#1622)\n"));
     assert!(card('侍').contains("KANJIDIC newspaper rank 1939"));
-    assert!(card('扌').contains("not counts): Unknown"));
+    assert!(card('扌').contains("\n  Estimated frequency: unknown\n"));
     // Reading mix for 待: ま/たい major; まち (raw 1.92%) stays Rare.
     let mix = card('待');
     let mix = &mix[mix.find("Reading mix").unwrap()..mix.find("\nComponents").unwrap()];

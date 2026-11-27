@@ -65,11 +65,11 @@ const RANK_OFFSET: f64 = 100.0;
 
 /// Fixed score_rank tiers: (last rank in tier, label).
 pub const STUDY_BANDS: [(i64, &str); 5] = [
-    (500, "very common (top 500)"),
-    (1000, "common (501–1,000)"),
-    (2000, "moderate (1,001–2,000)"),
-    (3000, "uncommon (2,001–3,000)"),
-    (i64::MAX, "rare (3,001+)"),
+    (500, "very common"),
+    (1000, "common"),
+    (2000, "moderate"),
+    (3000, "uncommon"),
+    (i64::MAX, "rare"),
 ];
 
 pub fn study_band(score_rank: i64) -> &'static str {
@@ -593,22 +593,17 @@ pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
         }
         None => s.push_str("\n  (not in KANJIDIC)"),
     }
+    // Method and caveats live in the README; the card keeps only band and rank.
     let study = conn
         .query_row(
-            "SELECT score_rank, spellings, (SELECT count(*) FROM kanji_freq) FROM kanji_freq WHERE ch = ?1",
+            "SELECT score_rank FROM kanji_freq WHERE ch = ?1",
             [&key],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            |r| r.get::<_, i64>(0),
         )
         .optional()?;
-    s.push_str("\n  Study frequency (local proxy from JPDB word ranks, not counts): ");
     match study {
-        Some((rank, n, total)) => write!(
-            s,
-            "{} — #{rank} of {total} glyphs, from {n} ranked spelling{}",
-            study_band(rank),
-            if n == 1 { "" } else { "s" }
-        )?,
-        None => s.push_str("Unknown — no ranked JPDB spelling contains it"),
+        Some(rank) => write!(s, "\n  Estimated frequency: {} (#{rank})", study_band(rank))?,
+        None => s.push_str("\n  Estimated frequency: unknown"),
     }
     format_reading_mix(conn, &key, &mut s)?;
 
@@ -811,7 +806,7 @@ mod tests {
   Kun: ま.つ -ま.ち
   Meanings: wait; depend on
   strokes 9 · grade 3 · old JLPT N3 · KANJIDIC newspaper rank 391 · jouyou
-  Study frequency (local proxy from JPDB word ranks, not counts): very common (top 500) — #1 of 5 glyphs, from 5 ranked spellings
+  Estimated frequency: very common (#1)
   Reading mix (estimate: JPDB-rank-weighted furigana-aligned dictionary words, not character usage): Unknown — no ranked word aligns a reading to it
 Components (KanjiVG):
   彳
@@ -996,10 +991,11 @@ Vocabulary by JPDB rank (4 of 4):
         assert!(close(rows[1].1, 1.0 / 100.0 + 1.0 / 400.0), "{rows:?}");
         assert_eq!((rows[2].0.as_str(), rows[2].2), ("𠮟", 1));
         assert!(close(rows[2].1, 1.0 / 2000.0));
-        assert_eq!(study_band(1), "very common (top 500)");
-        assert_eq!(study_band(501), "common (501–1,000)");
-        assert_eq!(study_band(3000), "uncommon (2,001–3,000)");
-        assert_eq!(study_band(3001), "rare (3,001+)");
+        assert_eq!(study_band(1), "very common");
+        assert_eq!(study_band(500), "very common");
+        assert_eq!(study_band(501), "common");
+        assert_eq!(study_band(3000), "uncommon");
+        assert_eq!(study_band(3001), "rare");
 
         conn.execute_batch(SCHEMA).unwrap();
         conn.execute_batch(
@@ -1012,7 +1008,7 @@ Vocabulary by JPDB rank (4 of 4):
         let card = lookup(&conn, '人').unwrap().unwrap();
         assert!(card.contains("KANJIDIC newspaper rank 5"), "{card}");
         assert!(
-            card.contains("not counts): Unknown — no ranked JPDB spelling contains it"),
+            card.contains("\n  Estimated frequency: unknown\n"),
             "{card}"
         );
     }
