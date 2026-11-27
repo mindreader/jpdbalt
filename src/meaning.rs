@@ -35,7 +35,7 @@ pub fn import(conn: &Connection) -> Result<()> {
 }
 
 pub const MATCH_SQL: &str = "
-SELECT g.form_id, g.sense_no, json_extract(s.glosses, '$[' || g.gloss_no || ']')
+SELECT g.form_id, g.sense_no, g.gloss_no, json_extract(s.glosses, '$[' || g.gloss_no || ']')
 FROM gloss_fts
 JOIN gloss g ON g.id = gloss_fts.rowid
 JOIN sense s ON s.form_id = g.form_id AND s.sense_no = g.sense_no
@@ -83,22 +83,42 @@ fn fts_phrase(query: &str) -> Option<String> {
 /// exactly to the query (see [`gloss_base`]) in sense 1, in a later sense, then
 /// phrase-in-gloss in sense 1, later sense. Within a tier: JPDB rank ascending,
 /// unranked last, spelling, reading, sequence — the word shortlist's tie-breaks.
-pub fn search(conn: &Connection, query: &str, reading: Option<&str>) -> Result<Vec<Entry>> {
+/// A meaning match: the full entry plus the best-matching gloss for the shortlist.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    pub entry: Entry,
+    pub gloss: String,
+}
+
+/// Shortlist line like [`crate::format_choice`], but showing the matched gloss.
+pub fn format_choice(n: usize, e: &Entry, gloss: &str) -> String {
+    let rank = e.jpdb_rank.map_or("unranked".to_string(), |r| format!("rank {r}"));
+    format!("{n}. {}【{}】 {rank} — {gloss}", e.spelling, e.reading)
+}
+
+pub fn search(conn: &Connection, query: &str, reading: Option<&str>) -> Result<Vec<Hit>> {
     let Some(phrase) = fts_phrase(query) else { return Ok(Vec::new()) };
     let want = gloss_base(query);
-    let mut best: HashMap<i64, u8> = HashMap::new();
+    // Per form, the best (tier, sense, gloss position) match; ties go to the earliest gloss.
+    let mut best: HashMap<i64, (u8, i64, i64, String)> = HashMap::new();
     let mut stmt = conn.prepare_cached(MATCH_SQL)?;
     let mut rows = stmt.query([phrase])?;
     while let Some(r) = rows.next()? {
-        let (form_id, sense_no, gloss): (i64, i64, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let (form_id, sense_no, gloss_no, gloss): (i64, i64, i64, String) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
         let tier = 2 * u8::from(gloss_base(&gloss) != want) + u8::from(sense_no != 1);
-        let e = best.entry(form_id).or_insert(tier);
-        *e = (*e).min(tier);
+        let cand = (tier, sense_no, gloss_no, gloss);
+        match best.get(&form_id) {
+            Some(cur) if *cur <= cand => {}
+            _ => {
+                best.insert(form_id, cand);
+            }
+        }
     }
     let mut form = conn.prepare_cached(FORM_SQL)?;
     let mut senses = conn.prepare_cached(SENSE_SQL)?;
     let mut out = Vec::new();
-    for (id, tier) in best {
+    for (id, (tier, _, _, gloss)) in best {
         let mut q = form.query(params![id, reading])?;
         let Some(r) = q.next()? else { continue };
         let mut e = Entry {
@@ -114,13 +134,13 @@ pub fn search(conn: &Connection, query: &str, reading: Option<&str>) -> Result<V
             let glosses: String = s.get(2)?;
             e.senses.push(Sense { no: s.get(0)?, tags: s.get(1)?, glosses: serde_json::from_str(&glosses)? });
         }
-        out.push((tier, e));
+        out.push((tier, Hit { entry: e, gloss }));
     }
-    out.sort_by(|(ta, a), (tb, b)| {
+    out.sort_by(|(ta, Hit { entry: a, .. }), (tb, Hit { entry: b, .. })| {
         (ta, a.jpdb_rank.is_none(), a.jpdb_rank, &a.spelling, &a.reading, a.seq)
             .cmp(&(tb, b.jpdb_rank.is_none(), b.jpdb_rank, &b.spelling, &b.reading, b.seq))
     });
-    Ok(out.into_iter().map(|(_, e)| e).collect())
+    Ok(out.into_iter().map(|(_, h)| h).collect())
 }
 
 #[cfg(test)]

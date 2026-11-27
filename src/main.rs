@@ -84,8 +84,16 @@ fn run() -> Result<ExitCode> {
             }
             // Word-first: exact spelling/reading (romaji converted); only on a miss fall
             // back to a kanji card for a lone Han character, then to English meanings.
+            // Meaning hits carry the matched gloss for the shortlist; word hits don't.
+            let mut matched: Option<Vec<String>> = None;
+            let mut by_meaning = |conn: &rusqlite::Connection| -> Result<Vec<jpdbalt::Entry>> {
+                let hits = jpdbalt::meaning::search(conn, &word, reading.as_deref())?;
+                let (entries, glosses) = hits.into_iter().map(|h| (h.entry, h.gloss)).unzip();
+                matched = Some(glosses);
+                Ok(entries)
+            };
             let entries = if meaning {
-                jpdbalt::meaning::search(&conn, &word, reading.as_deref())?
+                by_meaning(&conn)?
             } else {
                 let mut entries = jpdbalt::lookup(&conn, &jpdbalt::normalize_query(&word), reading.as_deref())?;
                 if entries.is_empty() && !vocabulary {
@@ -95,7 +103,7 @@ fn run() -> Result<ExitCode> {
                             return Ok(ExitCode::SUCCESS);
                         }
                     }
-                    entries = jpdbalt::meaning::search(&conn, &word, reading.as_deref())?;
+                    entries = by_meaning(&conn)?;
                 }
                 entries
             };
@@ -109,7 +117,10 @@ fn run() -> Result<ExitCode> {
                 (None, 1) => &entries[0],
                 (None, _) => {
                     for (i, e) in entries.iter().enumerate() {
-                        println!("{}", jpdbalt::format_choice(i + 1, e));
+                        match &matched {
+                            Some(g) => println!("{}", jpdbalt::meaning::format_choice(i + 1, e, &g[i])),
+                            None => println!("{}", jpdbalt::format_choice(i + 1, e)),
+                        }
                     }
                     return Ok(ExitCode::SUCCESS);
                 }

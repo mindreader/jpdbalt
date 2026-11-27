@@ -112,22 +112,29 @@ fn real_archives_import_and_exact_lookup() {
     assert_eq!(keys.len(), n);
 
     // English meanings: whole-token, case-insensitive; exact gloss bases first.
-    let w = jpdbalt::meaning::search(&conn, "wait", None).unwrap();
+    let hits = jpdbalt::meaning::search(&conn, "wait", None).unwrap();
+    // 何々 matches only in sense 3 ("wait"); the shortlist gloss must be that one.
+    let nani = hits.iter().find(|h| h.entry.spelling == "何々").unwrap();
+    assert_eq!(nani.gloss, "wait");
+    assert_eq!(nani.entry.senses[0].glosses[0], "what", "full senses keep original order");
+    assert!(hits.iter().all(|h| h.gloss.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|t| t == "wait")));
+    let w: Vec<_> = hits.into_iter().map(|h| h.entry).collect();
     assert_eq!((w[0].spelling.as_str(), w[0].reading.as_str(), w[0].jpdb_rank), ("待つ", "まつ", Some(102)));
     let top: Vec<_> = w.iter().take(3).map(|e| e.spelling.as_str()).collect();
     assert_eq!(top, ["待つ", "待ち構える", "俟つ"]);
-    assert_eq!(jpdbalt::meaning::search(&conn, "WAIT", None).unwrap(), w);
+    let upper: Vec<_> = jpdbalt::meaning::search(&conn, "WAIT", None).unwrap().into_iter().map(|h| h.entry).collect();
+    assert_eq!(upper, w);
     for e in &w {
         let all: Vec<_> = e.senses.iter().flat_map(|s| s.glosses.iter()).map(|g| g.to_lowercase()).collect();
         assert!(all.iter().any(|g| g.split(|c: char| !c.is_alphanumeric()).any(|t| t == "wait")), "{e:?}");
     }
     assert!(!w.iter().any(|e| e.senses.iter().flat_map(|s| s.glosses.iter()).all(|g| !g.to_lowercase().contains("wait"))));
-    let waiter = jpdbalt::meaning::search(&conn, "waiter", None).unwrap();
+    let waiter: Vec<_> = jpdbalt::meaning::search(&conn, "waiter", None).unwrap().into_iter().map(|h| h.entry).collect();
     assert!(!waiter.is_empty() && waiter.iter().all(|e| !w.contains(e)), "wait must not match waiter");
     let p = jpdbalt::meaning::search(&conn, "wait for", None).unwrap();
-    assert!(p.iter().any(|e| e.spelling == "待ち受ける") && p.len() < w.len());
+    assert!(p.iter().any(|h| h.entry.spelling == "待ち受ける") && p.len() < w.len());
     let r = jpdbalt::meaning::search(&conn, "wait", Some("まつ")).unwrap();
-    assert!(!r.is_empty() && r.iter().all(|e| e.reading == "まつ"));
+    assert!(!r.is_empty() && r.iter().all(|h| h.entry.reading == "まつ"));
     assert!(jpdbalt::meaning::search(&conn, "zzzqqq", None).unwrap().is_empty());
 
     // --reading filters both branches exactly.
