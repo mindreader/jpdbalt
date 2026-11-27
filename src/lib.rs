@@ -1,6 +1,7 @@
 //! Rebuildable local lexicon: imports pinned Yomitan-format archives into SQLite
 //! and answers exact spelling (+ optional reading) lookups.
 
+pub mod cache;
 pub mod deinflect;
 pub mod inflected;
 pub mod kanji;
