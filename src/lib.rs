@@ -13,7 +13,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: &str = "3";
+pub const SCHEMA_VERSION: &str = "4";
 pub const JMDICT_ZIP: &str = "JMdict_english.zip";
 pub const JPDB_ZIP: &str = "JPDB_v2.2_Frequency_2024-10-13.zip";
 pub const FURIGANA_ZIP: &str = "JmdictFurigana.json.zip";
@@ -358,6 +358,7 @@ fn build(path: &Path, sources: &Path) -> Result<ImportStats> {
     meaning::import(&tx)?;
     kanji::import(&tx, sources)?;
     import_jpdb(&tx, &mut jp, &mut st)?;
+    kanji::import_study_freq(&tx)?;
     import_furigana(&tx, &mut fu, &mut st)?;
     tx.execute_batch(
         "CREATE UNIQUE INDEX form_key ON form (spelling, reading, seq);

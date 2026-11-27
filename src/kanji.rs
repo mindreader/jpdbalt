@@ -47,6 +47,83 @@ CREATE TABLE kanjivg_group (
 ) WITHOUT ROWID;
 ";
 
+/// Approximate study frequency per written Han glyph, derived from `jpdb_rank`.
+/// score = Σ 1/(best_rank + 100) over distinct ranked spellings containing the glyph
+/// (best_rank = min rank over the spelling's readings); score_rank 1 = highest score.
+const STUDY_SCHEMA: &str = "
+CREATE TABLE kanji_freq (
+  ch TEXT PRIMARY KEY,
+  score REAL NOT NULL,
+  spellings INTEGER NOT NULL,
+  best_rank INTEGER NOT NULL,
+  score_rank INTEGER NOT NULL UNIQUE
+) WITHOUT ROWID;
+";
+
+/// Damps the head so a single very frequent word (rank 1 vs 50) does not dominate.
+const RANK_OFFSET: f64 = 100.0;
+
+/// Fixed score_rank tiers: (last rank in tier, label).
+pub const STUDY_BANDS: [(i64, &str); 5] = [
+    (500, "very common (top 500)"),
+    (1000, "common (501–1,000)"),
+    (2000, "moderate (1,001–2,000)"),
+    (3000, "uncommon (2,001–3,000)"),
+    (i64::MAX, "rare (3,001+)"),
+];
+
+pub fn study_band(score_rank: i64) -> &'static str {
+    STUDY_BANDS
+        .iter()
+        .find(|(last, _)| score_rank <= *last)
+        .map_or("rare", |b| b.1)
+}
+
+/// CJK ideographs: unified, extension A, compatibility, and supplementary-plane blocks.
+pub fn is_han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{323AF}')
+}
+
+/// Builds `kanji_freq` from the already-filled `jpdb_rank` table inside the caller's
+/// transaction. Returns the number of scored glyphs.
+pub fn import_study_freq(conn: &Connection) -> Result<u64> {
+    conn.execute_batch(STUDY_SCHEMA)?;
+    let mut acc: std::collections::HashMap<char, (f64, i64, i64)> = Default::default();
+    {
+        // Fixed spelling order keeps float summation, and therefore ties, reproducible.
+        let mut stmt = conn.prepare(
+            "SELECT spelling, min(rank) FROM jpdb_rank GROUP BY spelling ORDER BY spelling",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let spelling: String = r.get(0)?;
+            let rank: i64 = r.get(1)?;
+            let mut seen: Vec<char> = spelling.chars().filter(|&c| is_han(c)).collect();
+            seen.sort_unstable();
+            seen.dedup();
+            for c in seen {
+                let e = acc.entry(c).or_insert((0.0, 0, i64::MAX));
+                e.0 += 1.0 / (rank as f64 + RANK_OFFSET);
+                e.1 += 1;
+                e.2 = e.2.min(rank);
+            }
+        }
+    }
+    let mut scored: Vec<_> = acc.into_iter().collect();
+    scored.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0).then(a.0.cmp(&b.0)));
+    let mut ins = conn.prepare(
+        "INSERT INTO kanji_freq (ch, score, spellings, best_rank, score_rank) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (i, (c, (score, n, best))) in scored.iter().enumerate() {
+        ins.execute(params![c.to_string(), score, n, best, i as i64 + 1])?;
+    }
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('count.kanji_freq', ?1)",
+        [scored.len().to_string()],
+    )?;
+    Ok(scored.len() as u64)
+}
+
 /// JPDB-ranked spellings containing `?1` that the lexicon can also look up (a `form`
 /// row exists). Stable order: rank, spelling, reading.
 const VOCAB_SQL: &str = "
@@ -392,6 +469,23 @@ pub fn lookup(conn: &Connection, ch: char) -> Result<Option<String>> {
         }
         None => s.push_str("\n  (not in KANJIDIC)"),
     }
+    let study = conn
+        .query_row(
+            "SELECT score_rank, spellings, (SELECT count(*) FROM kanji_freq) FROM kanji_freq WHERE ch = ?1",
+            [&key],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+        )
+        .optional()?;
+    s.push_str("\n  Study frequency (local proxy from JPDB word ranks, not counts): ");
+    match study {
+        Some((rank, n, total)) => write!(
+            s,
+            "{} — #{rank} of {total} glyphs, from {n} ranked spelling{}",
+            study_band(rank),
+            if n == 1 { "" } else { "s" }
+        )?,
+        None => s.push_str("Unknown — no ranked JPDB spelling contains it"),
+    }
     s.push_str(
         "\n  Reading frequency shares: unavailable (installed data has no per-reading counts)",
     );
@@ -572,6 +666,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(LEXICON_FIXTURE).unwrap();
         conn.execute_batch(SCHEMA).unwrap();
+        import_study_freq(&conn).unwrap();
         let bank = json!([["待", "タイ", "ま.つ -ま.ち", "jouyou", ["wait", "depend on"],
             {"freq": "391", "grade": "3", "jlpt": "3", "strokes": "9", "skip": "1-3-6"}],
             ["寺", "ジ", "てら", "jouyou", ["Buddhist temple"], {}]]);
@@ -593,6 +688,7 @@ mod tests {
   Kun: ま.つ -ま.ち
   Meanings: wait; depend on
   strokes 9 · grade 3 · old JLPT N3 · KANJIDIC newspaper rank 391 · jouyou
+  Study frequency (local proxy from JPDB word ranks, not counts): very common (top 500) — #1 of 5 glyphs, from 5 ranked spellings
   Reading frequency shares: unavailable (installed data has no per-reading counts)
 Components (KanjiVG):
   彳
@@ -715,6 +811,7 @@ Vocabulary by JPDB rank (4 of 4):
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(LEXICON_FIXTURE).unwrap();
         conn.execute_batch(SCHEMA).unwrap();
+        import_study_freq(&conn).unwrap();
         let bank = json!([
             ["小", "", "", "", ["little", "small"], {}],
             ["少", "", "", "", ["few"], {}],
@@ -739,6 +836,58 @@ Vocabulary by JPDB rank (4 of 4):
         let card = lookup(&conn, '尖').unwrap().unwrap();
         assert!(
             !card.contains("Keyword") && card.contains("\n  小  little\n  大\n"),
+            "{card}"
+        );
+    }
+
+    #[test]
+    fn study_freq_weighting_unique_spellings_and_written_glyphs_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+             CREATE TABLE jpdb_rank (spelling TEXT NOT NULL, reading TEXT NOT NULL, rank INTEGER NOT NULL,
+               PRIMARY KEY (spelling, reading)) WITHOUT ROWID;
+             -- 日本: two readings → one vote at the best rank 0. 日々: 日 counted once, 々 is not Han.
+             -- 本: one spelling. 人 only via a kana reading of 人: never (readings are ignored).
+             INSERT INTO jpdb_rank VALUES ('日本', 'にほん', 0), ('日本', 'にっぽん', 900),
+               ('日々', 'ひび', 100), ('本', 'ほん', 300), ('ひと', 'ひと', 5), ('𠮟る', 'しかる', 1900);",
+        )
+        .unwrap();
+        assert_eq!(import_study_freq(&conn).unwrap(), 3);
+        let rows: Vec<(String, f64, i64, i64, i64)> = conn
+            .prepare("SELECT ch, score, spellings, best_rank, score_rank FROM kanji_freq ORDER BY score_rank")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].2, rows[0].3, rows[0].4),
+            ("日", 2, 0, 1)
+        );
+        assert!(close(rows[0].1, 1.0 / 100.0 + 1.0 / 200.0), "{rows:?}");
+        assert_eq!((rows[1].0.as_str(), rows[1].2, rows[1].4), ("本", 2, 2));
+        assert!(close(rows[1].1, 1.0 / 100.0 + 1.0 / 400.0), "{rows:?}");
+        assert_eq!((rows[2].0.as_str(), rows[2].2), ("𠮟", 1));
+        assert!(close(rows[2].1, 1.0 / 2000.0));
+        assert_eq!(study_band(1), "very common (top 500)");
+        assert_eq!(study_band(501), "common (501–1,000)");
+        assert_eq!(study_band(3000), "uncommon (2,001–3,000)");
+        assert_eq!(study_band(3001), "rare (3,001+)");
+
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE form (id INTEGER PRIMARY KEY, seq INTEGER, spelling TEXT, reading TEXT);
+             CREATE TABLE sense (form_id INTEGER, sense_no INTEGER, tags TEXT, glosses TEXT);",
+        )
+        .unwrap();
+        let bank = json!([["人", "ジン", "ひと", "", ["person"], {"freq": "5"}]]);
+        import_kanjidic_bank(&conn, &bank).unwrap();
+        let card = lookup(&conn, '人').unwrap().unwrap();
+        assert!(card.contains("KANJIDIC newspaper rank 5"), "{card}");
+        assert!(
+            card.contains("not counts): Unknown — no ranked JPDB spelling contains it"),
             "{card}"
         );
     }

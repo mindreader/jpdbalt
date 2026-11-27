@@ -143,6 +143,13 @@ fn real_archives_import_and_exact_lookup() {
     let e = jpdbalt::lookup(&conn, "居る", Some("おる")).unwrap();
     assert!(!e.is_empty() && e.iter().all(|x| x.reading == "おる"));
 
+    // Study-frequency proxy: global score ranks and fixed bands.
+    let card = |c| jpdbalt::kanji::lookup(&conn, c).unwrap().unwrap();
+    assert!(card('士').contains("very common (top 500) — #326 of 5531 glyphs, from 351 ranked spellings"));
+    assert!(card('侍').contains("moderate (1,001–2,000) — #1622 of 5531 glyphs"));
+    assert!(card('侍').contains("KANJIDIC newspaper rank 1939"));
+    assert!(card('扌').contains("not counts): Unknown"));
+
     // Literal KanjiVG membership of 小: 126 hosts, direct beats nested, ranked first.
     let t = std::time::Instant::now();
     let hosts = jpdbalt::kanji::used_in(&conn, '小').unwrap();
