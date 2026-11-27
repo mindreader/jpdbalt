@@ -163,6 +163,9 @@ fn real_archives_import_and_exact_lookup() {
     assert_eq!(first("高かった"), ("高い".into(), "たかい".into(), Some("past".into())));
     assert_eq!(first("食べなかった").0, "食べる");
     assert_eq!(first("待ちます").0, "待つ");
+    assert_eq!(first("聞こえてくる"), ("聞こえる".into(), "きこえる".into(), Some("te-form + くる".into())));
+    assert_eq!(first("聞こえてきた").2.as_deref(), Some("te-form + くる + past"));
+    assert_eq!(first("飛んでくる"), ("飛ぶ".into(), "とぶ".into(), Some("te-form + くる".into())));
     let kita = inf("きた", None);
     assert_eq!((kita[0].0.as_str(), kita[0].2.as_deref()), ("北", None), "{kita:?}");
     let pos = |s: &str| kita.iter().position(|x| x.0 == s && x.2.is_some());
@@ -198,6 +201,8 @@ fn real_archives_import_and_exact_lookup() {
     // Deinflection: entry with ordered labels; きた mixes exact and inflected groups.
     let te = lj("切っている", "auto", None, None, None).unwrap();
     assert_eq!((te["id"]["spelling"].as_str(), te["inflection"]["labels"].clone()), (Some("切る"), json!(["te-form", "いる"])));
+    let kk = lj("聞こえてくる", "auto", None, None, None).unwrap();
+    assert_eq!((kk["id"]["spelling"].as_str(), kk["inflection"]["labels"].clone()), (Some("聞こえる"), json!(["te-form", "くる"])));
     let kita = lj("きた", "auto", None, None, None).unwrap();
     assert_eq!(kita["groups"][0]["id"]["spelling"], "北");
     assert!(kita["groups"][0]["inflection"].is_null());

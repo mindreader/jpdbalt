@@ -197,6 +197,12 @@ fn build() -> Vec<Rule> {
         r(te, "て", V1X, TE, "いる");
         r(de, "で", V1X, TE, "いる");
     }
+    // Directional くる; inflected forms come through the 来る rules below.
+    let vk = VK as u32;
+    for (te, de) in [("てくる", "でくる"), ("て来る", "で来る")] {
+        r(te, "て", vk, TE, "くる");
+        r(de, "で", vk, TE, "くる");
+    }
     r("てしまう", "て", V5UX, TE, "-te shimau");
     r("でしまう", "で", V5UX, TE, "-te shimau");
     r("ちゃう", "て", V5UX, TE, "-te shimau");
@@ -280,7 +286,6 @@ fn build() -> Vec<Rule> {
     r("い", "る", SURF, aru, "imperative");
 
     // 来る: kana stems vary, kanji spelling keeps 来.
-    let vk = VK as u32;
     for (kana, kanji, cin, label) in [
         ("きて", "来て", TE, "te-form"),
         ("きた", "来た", SURF, "past"),
@@ -400,6 +405,27 @@ mod tests {
             &["causative", "passive/potential", "past"],
         );
         yes("書かされる", "書く", "v5k", &["causative-passive"]);
+        yes("聞こえてくる", "聞こえる", "v1", &["te-form", "くる"]);
+        yes(
+            "聞こえてきた",
+            "聞こえる",
+            "v1",
+            &["te-form", "くる", "past"],
+        );
+        yes(
+            "聞こえて来た",
+            "聞こえる",
+            "v1",
+            &["te-form", "くる", "past"],
+        );
+        yes("飛んでくる", "飛ぶ", "v5b", &["te-form", "くる"]);
+        yes(
+            "飛んできました",
+            "飛ぶ",
+            "v5b",
+            &["te-form", "くる", "polite past"],
+        );
+        no("聞こえてくる", "くる", "vk");
         yes(
             "食べちゃった",
             "食べる",
