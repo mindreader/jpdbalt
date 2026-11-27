@@ -81,6 +81,12 @@ fn real_archives_import_and_exact_lookup() {
     for s in ["いる", "居る", "要る"] {
         assert!(e.iter().any(|x| x.spelling == s), "{s} missing");
     }
+    // Romaji is normalized to the same kana query, so choices and order are identical.
+    let kana = jpdbalt::lookup(&conn, "つく", None).unwrap();
+    assert_eq!(jpdbalt::lookup(&conn, &jpdbalt::normalize_query("tsuku"), None).unwrap(), kana);
+    for s in ["着く", "付く"] {
+        assert!(kana.iter().any(|x| x.spelling == s), "{s} missing");
+    }
     // --reading filters both branches exactly.
     let e = jpdbalt::lookup(&conn, "いる", Some("おる")).unwrap();
     assert!(e.is_empty(), "{e:?}");

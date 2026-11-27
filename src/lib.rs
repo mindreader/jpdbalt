@@ -435,6 +435,20 @@ pub fn open_readonly(db: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Romaji queries (ASCII letters, `'`, `-` only) become hiragana via wana_kana, e.g.
+/// `tsuku` → `つく`. Anything else, or romaji that doesn't fully convert, is unchanged.
+pub fn normalize_query(query: &str) -> String {
+    let romaji = !query.is_empty() && query.chars().all(|c| c.is_ascii_alphabetic() || c == '\'' || c == '-');
+    if romaji {
+        use wana_kana::{ConvertJapanese, IsJapaneseStr};
+        let kana = query.to_ascii_lowercase().as_str().to_hiragana();
+        if kana.as_str().is_kana() {
+            return kana;
+        }
+    }
+    query.to_string()
+}
+
 pub fn lookup(conn: &Connection, query: &str, reading: Option<&str>) -> Result<Vec<Entry>> {
     let mut forms = conn.prepare_cached(LOOKUP_SQL)?;
     let mut senses = conn.prepare_cached(SENSE_SQL)?;
@@ -509,6 +523,17 @@ mod tests {
             {"tag": "ul", "data": {"content": "references"}, "content": {"tag": "li", "content": "see: x"}}
         ]}]);
         assert_eq!(extract_glosses(&defs), vec!["to be ...-ing", "a b"]);
+    }
+
+    #[test]
+    fn romaji_queries_become_hiragana() {
+        assert_eq!(normalize_query("tsuku"), "つく");
+        assert_eq!(normalize_query("TSUKU"), "つく");
+        assert_eq!(normalize_query("gakkou"), "がっこう");
+        assert_eq!(normalize_query("kon'ya"), "こんや");
+        assert_eq!(normalize_query("付く"), "付く");
+        assert_eq!(normalize_query("つく"), "つく");
+        assert_eq!(normalize_query("q"), "q");
     }
 
     #[test]

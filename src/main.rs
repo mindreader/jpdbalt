@@ -48,7 +48,7 @@ fn run() -> Result<ExitCode> {
         "lookup" => {
             let Some(word) = word else { bail!("SPELLING_OR_READING is required\n{USAGE}") };
             let conn = jpdbalt::open_readonly(&db)?;
-            let entries = jpdbalt::lookup(&conn, &word, reading.as_deref())?;
+            let entries = jpdbalt::lookup(&conn, &jpdbalt::normalize_query(&word), reading.as_deref())?;
             if entries.is_empty() {
                 eprintln!("no exact entry for {word}");
                 return Ok(ExitCode::from(1));
