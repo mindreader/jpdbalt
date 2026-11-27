@@ -49,10 +49,18 @@ fn real_archives_import_and_exact_lookup() {
     );
     assert!(e[0].senses.iter().any(|s| s.glosses.iter().any(|g| g == "to perch on")));
 
-    // いる: JPDB has only reading-less, duplicated ranks for this key, so none is attached.
+    // いる: reading-less ranks 18 and 701 are resolved only by Kana-ZIP links
+    // (居る 18㋕, 要る 701㋕); the JMdict kana form いる belongs to 居る's sequence.
     let e = jpdbalt::lookup(&conn, "いる", Some("いる")).unwrap();
-    let literal: Vec<_> = e.iter().filter(|x| x.spelling == "いる").collect();
-    assert!(!literal.is_empty() && literal.iter().all(|x| x.jpdb_rank.is_none()), "{e:?}");
+    let literal: Vec<_> = e.iter().filter(|x| x.spelling == "いる").map(|x| (x.seq, x.jpdb_rank)).collect();
+    assert_eq!(literal, [(1577980, Some(18))]);
+    assert_eq!(e[1].spelling, "居る");
+    assert_eq!(e[1].jpdb_rank, Some(3021), "kanji ranks stay exact");
+    // くれる: literal kana rank 40 (呉れる 40㋕) first, kanji ranks preserved; romaji the same.
+    let k = jpdbalt::lookup(&conn, "くれる", None).unwrap();
+    let got: Vec<_> = k.iter().take(3).map(|x| (x.spelling.as_str(), x.seq, x.jpdb_rank)).collect();
+    assert_eq!(got, [("くれる", 1269130, Some(40)), ("暮れる", 1514960, Some(7745)), ("呉れる", 1269130, Some(30172))]);
+    assert_eq!(jpdbalt::lookup(&conn, &jpdbalt::normalize_query("kureru"), None).unwrap(), k);
     // 居る/いる and 居る/おる stay separate sequences.
     let seqs: Vec<_> = jpdbalt::lookup(&conn, "居る", None).unwrap().iter().map(|x| (x.seq, x.reading.clone())).collect();
     assert!(seqs.contains(&(1577980, "いる".into())) && seqs.contains(&(1577985, "おる".into())), "{seqs:?}");
@@ -99,14 +107,25 @@ fn real_archives_import_and_exact_lookup() {
             ("士", Some(146901), Some(4))
         ]
     );
-    // いる has reading-less ranks 18 and 701 and several いる sequences: never attributed.
-    let n: i64 = conn
-        .query_row("SELECT count(*) FROM spelling_rank WHERE spelling IN ('いる', 'イル')", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(n, 0);
-    assert!(jpdbalt::shares::spelling_shares(&conn, 1577980, "いる").unwrap().is_empty());
-    // Only one attributable ranked spelling (学校/がっこう): no comparison.
-    assert!(jpdbalt::shares::spelling_shares(&conn, 1206730, "がっこう").unwrap().is_empty());
+    // いる/くれる kana ranks come only from one-to-one links; no unique-rank guess.
+    let rows: Vec<(String, i64, i64)> = conn
+        .prepare("SELECT spelling, seq, rank FROM spelling_rank WHERE spelling IN ('いる', 'イル', 'くれる') ORDER BY spelling, seq")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("いる".into(), 1546640, 701),
+            ("いる".into(), 1577980, 18),
+            ("くれる".into(), 1269130, 40),
+            ("くれる".into(), 1514960, 66301)
+        ]
+    );
+    // Only one attributable ranked spelling for 最も/もっとも: no comparison.
+    assert!(jpdbalt::shares::spelling_shares(&conn, 1293700, "もっとも").unwrap().is_empty());
 
     // Vocabulary for 付く/つく: aligned つく compounds only, ranked, no self, no 着く.
     let v = jpdbalt::vocabulary(&conn, "付く", "つく").unwrap();

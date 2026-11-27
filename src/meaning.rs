@@ -42,9 +42,11 @@ JOIN sense s ON s.form_id = g.form_id AND s.sense_no = g.sense_no
 WHERE gloss_fts MATCH ?1";
 
 const FORM_SQL: &str = "
-SELECT f.seq, f.spelling, f.reading, j.rank, r.ruby
+SELECT f.seq, f.spelling, f.reading, coalesce(j.rank, k.rank), r.ruby
 FROM form f
 LEFT JOIN jpdb_rank j ON j.spelling = f.spelling AND j.reading = f.reading
+LEFT JOIN spelling_rank k
+  ON k.seq = f.seq AND k.reading = f.reading AND k.spelling = f.spelling AND k.kana_evidence = 1
 LEFT JOIN furigana r ON r.spelling = f.spelling AND r.reading = f.reading
 WHERE f.id = ?1 AND (?2 IS NULL OR f.reading = ?2)";
 

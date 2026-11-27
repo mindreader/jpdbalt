@@ -14,11 +14,13 @@ use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: &str = "6";
+pub const SCHEMA_VERSION: &str = "7";
 pub const JMDICT_ZIP: &str = "JMdict_english.zip";
 pub const JPDB_ZIP: &str = "JPDB_v2.2_Frequency_2024-10-13.zip";
 pub const FURIGANA_ZIP: &str = "JmdictFurigana.json.zip";
 const JPDB_REVISION: &str = "JPDB v2.2 Frequency 2024-10-13";
+pub const JPDB_KANA_ZIP: &str = "JPDB_v2.2_Frequency_Kana_2024-10-13.zip";
+const JPDB_KANA_REVISION: &str = "JPDB v2.2 Frequency Kana 2024-10-13";
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -54,16 +56,19 @@ CREATE TABLE furigana (
 
 /// Exact match on spelling OR stored reading; `?2` NULL means any reading. The UNION
 /// of two indexed id probes (`form_key`, `form_reading`) yields each form row once.
-/// Order: JPDB rank ascending, unranked last, then spelling, reading, sequence.
+/// Rank: exact keyed JPDB rank, else attributed kana evidence for this exact kana
+/// form (`shares`). Order: rank ascending, unranked last, spelling, reading, sequence.
 pub const LOOKUP_SQL: &str = "
-SELECT f.id, f.seq, f.spelling, f.reading, j.rank, r.ruby
+SELECT f.id, f.seq, f.spelling, f.reading, coalesce(j.rank, k.rank) AS best_rank, r.ruby
 FROM form f
 LEFT JOIN jpdb_rank j ON j.spelling = f.spelling AND j.reading = f.reading
+LEFT JOIN spelling_rank k
+  ON k.seq = f.seq AND k.reading = f.reading AND k.spelling = f.spelling AND k.kana_evidence = 1
 LEFT JOIN furigana r ON r.spelling = f.spelling AND r.reading = f.reading
 WHERE f.id IN (SELECT id FROM form WHERE spelling = ?1
                UNION SELECT id FROM form WHERE reading = ?1)
   AND (?2 IS NULL OR f.reading = ?2)
-ORDER BY j.rank IS NULL, j.rank, f.spelling, f.reading, f.seq";
+ORDER BY best_rank IS NULL, best_rank, f.spelling, f.reading, f.seq";
 
 pub const SENSE_SQL: &str =
     "SELECT sense_no, tags, glosses FROM sense WHERE form_id = ?1 ORDER BY sense_no";
@@ -337,6 +342,35 @@ fn import_jpdb(tx: &Connection, src: &mut Source, st: &mut ImportStats) -> Resul
     Ok(())
 }
 
+/// Kana ZIP rows keyed by (spelling, reading) whose display value is `<value>㋕` say
+/// "this word written in kana has rank <value>". They go to the temp table
+/// `jpdb_kana_link` for `shares::import`; nothing else is taken from this archive.
+fn import_jpdb_kana_links(tx: &Connection, src: &mut Source) -> Result<()> {
+    let banks = members_with_prefix(src, "term_meta_bank_");
+    ensure!(!banks.is_empty(), "{} has no term meta banks", src.name);
+    tx.execute_batch("CREATE TEMP TABLE jpdb_kana_link (spelling TEXT NOT NULL, reading TEXT NOT NULL, rank INTEGER NOT NULL)")?;
+    let mut ins = tx.prepare("INSERT INTO jpdb_kana_link VALUES (?1, ?2, ?3)")?;
+    for bank in banks {
+        let rows = read_json(src, &bank)?;
+        for row in rows.as_array().ok_or_else(|| anyhow!("{bank} is not an array"))? {
+            let r = row.as_array().filter(|r| r.len() == 3).ok_or_else(|| anyhow!("bad row in {bank}"))?;
+            let (Some(term), Some(reading), Some(freq)) =
+                (r[0].as_str(), r[2].get("reading").and_then(Value::as_str), r[2].get("frequency"))
+            else {
+                continue;
+            };
+            let value = freq.get("value").and_then(Value::as_i64);
+            let display = freq.get("displayValue").and_then(Value::as_str);
+            if let (Some(v), Some(d)) = (value, display) {
+                if d == format!("{v}㋕") {
+                    ins.execute(params![term, reading, v])?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn import_furigana(tx: &Connection, src: &mut Source, st: &mut ImportStats) -> Result<Value> {
     let rows = read_json(src, "JmdictFurigana.json")?;
     let mut ins = tx.prepare("INSERT INTO furigana (spelling, reading, ruby) VALUES (?1, ?2, ?3)")?;
@@ -361,6 +395,9 @@ fn build(path: &Path, sources: &Path) -> Result<ImportStats> {
     let jm_rev = index_revision(&mut jm)?;
     let jp_rev = index_revision(&mut jp)?;
     ensure!(jp_rev == JPDB_REVISION, "{JPDB_ZIP}: expected revision {JPDB_REVISION:?}, got {jp_rev:?}");
+    let mut jk = open_source(sources, JPDB_KANA_ZIP)?;
+    let jk_rev = index_revision(&mut jk)?;
+    ensure!(jk_rev == JPDB_KANA_REVISION, "{JPDB_KANA_ZIP}: expected revision {JPDB_KANA_REVISION:?}, got {jk_rev:?}");
 
     let mut conn = Connection::open(path)?;
     // The file is unpublished scratch until the build succeeds, so durability is moot.
@@ -372,6 +409,7 @@ fn build(path: &Path, sources: &Path) -> Result<ImportStats> {
     meaning::import(&tx)?;
     kanji::import(&tx, sources)?;
     import_jpdb(&tx, &mut jp, &mut st)?;
+    import_jpdb_kana_links(&tx, &mut jk)?;
     shares::import(&tx)?;
     kanji::import_study_freq(&tx)?;
     let furigana = import_furigana(&tx, &mut fu, &mut st)?;
@@ -392,6 +430,9 @@ fn build(path: &Path, sources: &Path) -> Result<ImportStats> {
             ("jpdb.file".into(), jp.name.into()),
             ("jpdb.sha256".into(), jp.sha256.clone()),
             ("jpdb.revision".into(), jp_rev),
+            ("jpdb_kana.file".into(), jk.name.into()),
+            ("jpdb_kana.sha256".into(), jk.sha256.clone()),
+            ("jpdb_kana.revision".into(), jk_rev),
             ("furigana.file".into(), fu.name.into()),
             ("furigana.sha256".into(), fu.sha256.clone()),
             ("count.forms".into(), s.forms.to_string()),
