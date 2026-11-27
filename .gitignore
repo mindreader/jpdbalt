@@ -1,0 +1,6 @@
+/*.zip
+/*.gz
+/*.sqlite
+/*.sqlite-*
+/target/
+/result
