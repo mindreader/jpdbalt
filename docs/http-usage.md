@@ -4,7 +4,7 @@
 
 ```sh
 install -d -m 700 "$HOME/.cache/jpdbalt-server"
-jpdbalt-server --sources /home/toad/working/jpdbalt --cache-dir "$HOME/.cache/jpdbalt-server" --port 7457
+jpdbalt-server --sources ~/jpdbalt-sources --cache-dir "$HOME/.cache/jpdbalt-server" --port 7457
 ```
 
 Binds `127.0.0.1` only; there is no option to bind anything else. One request per connection, `GET` only, no CORS headers, no UI. `Host` must be `127.0.0.1:PORT` or `localhost:PORT` with the exact bound port (DNS-rebinding guard). The request head is capped at 8 KiB and 32 headers, the target at 2048 bytes, with 5 s I/O timeouts and a 10 s head deadline; request bodies are rejected. Four worker threads share one read-only connection.
