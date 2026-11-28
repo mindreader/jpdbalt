@@ -2,6 +2,7 @@
 //! and answers exact spelling (+ optional reading) lookups.
 
 pub mod cache;
+pub mod compose;
 pub mod deinflect;
 pub mod fetch;
 pub mod inflected;
@@ -611,7 +612,7 @@ WHERE instr(f.spelling, ?1) > 0 AND f.spelling <> ?1";
 /// Alignment units `(text chars, reading)`: an annotated ruby span is indivisible,
 /// unannotated kana aligns char by char. `None` when the stored ruby (or, without
 /// ruby, an identical kana spelling) does not reproduce spelling and reading exactly.
-fn alignment_units(spelling: &str, reading: &str, ruby: Option<&str>) -> Option<Vec<(Vec<char>, String)>> {
+pub(crate) fn alignment_units(spelling: &str, reading: &str, ruby: Option<&str>) -> Option<Vec<(Vec<char>, String)>> {
     let mut units = Vec::new();
     match ruby {
         Some(ruby) => {

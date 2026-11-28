@@ -121,6 +121,8 @@ pub struct EntryView {
     pub shares: Vec<Share>,
     pub vocabulary: Option<Vec<GroupWord>>,
     pub prefix: Option<Prefix>,
+    /// Words found inside the selected form (see [`crate::compose`]).
+    pub composed_of: Vec<crate::compose::Part>,
 }
 
 #[derive(Debug, Clone)]
@@ -258,7 +260,8 @@ fn word_lookup(conn: &Connection, q: &str, mode: Mode, reading: Option<&str>, pi
 fn view(conn: &Connection, entry: Entry, via: Option<Via>, vocabulary: bool) -> Result<EntryView, Error> {
     let shares = crate::shares::spelling_shares(conn, entry.seq, &entry.reading)?;
     let vocabulary = if vocabulary { Some(crate::vocabulary(conn, &entry.spelling, &entry.reading)?) } else { None };
-    Ok(EntryView { entry, via, shares, vocabulary, prefix: None })
+    let composed_of = crate::compose::compose(conn, &entry.spelling, &entry.reading, entry.ruby.as_deref())?;
+    Ok(EntryView { entry, via, shares, vocabulary, prefix: None, composed_of })
 }
 
 /// Exact form by its stable ID tuple; no normalization, no inflection.
@@ -362,6 +365,7 @@ fn entry_view_json(conn: &Connection, v: &EntryView) -> Result<Value, Error> {
         "spelling_shares": shares,
         "vocabulary": v.vocabulary.as_ref().map(|w| w.iter().map(vocab_json).collect::<Vec<_>>()),
         "kanji_keywords": crate::kanji::keywords(conn, &e.spelling)?,
+        "composed_of": v.composed_of.iter().map(|p| json!({"id": id(p.seq, &p.spelling, &p.reading), "gloss": p.gloss})).collect::<Vec<_>>(),
     });
     add_prefix(&mut out, &v.prefix);
     Ok(out)

@@ -141,6 +141,11 @@ fn print_outcome(word: &str, outcome: &Outcome) {
                 println!("{surface} ← {} ({})", via.base, via.label());
             }
             println!("{}", jpdbalt::format_entry(e));
+            if !v.composed_of.is_empty() {
+                let parts: Vec<_> =
+                    v.composed_of.iter().map(|p| format!("{}【{}】 {}", p.spelling, p.reading, p.gloss)).collect();
+                println!("\nComposed of: {}", parts.join(" + "));
+            }
             if !v.shares.is_empty() {
                 println!("\n{}", jpdbalt::shares::format_shares(&v.shares));
             }

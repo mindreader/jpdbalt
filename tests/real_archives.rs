@@ -252,6 +252,40 @@ fn real_archives_import_and_exact_lookup() {
     assert!(matches!(lj("時", "auto", None, None, Some("toki")), Err(QErr::BadRequest(_))));
     assert!(matches!(lj("時", "kanji", None, None, Some("時")), Err(QErr::BadRequest(_))));
     assert!(matches!(lj("小", "kanji", Some("しょう"), None, None), Err(QErr::BadRequest(_))));
+    // Composed of: exact aligned forms inside the selected form, stable IDs and glosses.
+    let parts = |seq: i64, sp: &str, rd: &str| -> Vec<(i64, String, String, String)> {
+        let v = query::entry_json(&conn, seq, sp, rd, false).unwrap();
+        v["composed_of"].as_array().unwrap().iter().map(|p| (
+            p["id"]["seq"].as_i64().unwrap(), p["id"]["spelling"].as_str().unwrap().to_string(),
+            p["id"]["reading"].as_str().unwrap().to_string(), p["gloss"].as_str().unwrap().to_string())).collect()
+    };
+    let t = |seq: i64, sp: &str, rd: &str, g: &str| (seq, sp.to_string(), rd.to_string(), g.to_string());
+    assert_eq!(parts(1953030, "生野菜", "なまやさい"), [t(1378450, "生", "なま", "raw"), t(1537370, "野菜", "やさい", "vegetable")]);
+    assert_eq!(parts(5584572, "任天堂", "にんてんどう"), [t(1467110, "任", "にん", "obligation"), t(1440050, "天堂", "てんどう", "heaven")]);
+    // 共同 cooperation (1591660), not the Kyodo News company entry (5220560).
+    assert_eq!(parts(1933270, "共同作業", "きょうどうさぎょう"), [t(1591660, "共同", "きょうどう", "cooperation"), t(1297540, "作業", "さぎょう", "work")]);
+    // Particle が and suffix 中 stay uncovered; 雰囲 has no form.
+    assert_eq!(parts(1591050, "気が付く", "きがつく"), [t(1221520, "気", "き", "spirit"), t(1495740, "付く", "つく", "to be attached")]);
+    assert_eq!(parts(1753790, "世界中", "せかいじゅう"), [t(1373860, "世界", "せかい", "the world")]);
+    assert_eq!(parts(1505070, "雰囲気", "ふんいき"), [t(1221520, "気", "き", "spirit")]);
+    // No furigana row (unknown alignment), grouped ruby, and no proper part: empty.
+    let empty = |q: &str, r: &str| {
+        let v = lj(q, "auto", Some(r), None, None).unwrap();
+        assert_eq!(v["kind"], "entry", "{q}");
+        assert_eq!(v["composed_of"], json!([]), "{q}");
+    };
+    empty("真っ赤", "まっか");
+    empty("今日", "きょう");
+    assert!(parts(1591660, "共同", "きょうどう").is_empty());
+    // Each part ID opens via /v1/entry; lookup and entry agree; parts are not recursed.
+    let via_lookup = lj("共同作業", "auto", None, None, None).unwrap();
+    assert_eq!(via_lookup["composed_of"], query::entry_json(&conn, 1933270, "共同作業", "きょうどうさぎょう", false).unwrap()["composed_of"]);
+    for p in via_lookup["composed_of"].as_array().unwrap() {
+        let id = &p["id"];
+        let e = query::entry_json(&conn, id["seq"].as_i64().unwrap(), id["spelling"].as_str().unwrap(), id["reading"].as_str().unwrap(), false).unwrap();
+        assert_eq!(e["id"], *id);
+    }
+
     // Auto prefix fallback: whole query first, then the longest leading Japanese prefix.
     let pre = lj("行ってしまいましょうか", "auto", None, None, None).unwrap();
     assert_eq!((pre["kind"].as_str(), pre["matched_surface"].as_str(), pre["remainder"].as_str()),
