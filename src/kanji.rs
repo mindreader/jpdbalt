@@ -529,6 +529,37 @@ fn first_meaning(meanings: &str) -> Result<Option<String>> {
         .next())
 }
 
+/// Provisional keyword of the exact glyph: its first KANJIDIC meaning, if nonempty.
+/// Shared by cards and entry `kanji_keywords`; never falls back to variant glyphs.
+fn keyword_of(meanings: &str) -> Result<Option<String>> {
+    Ok(first_meaning(meanings)?.filter(|k| !k.is_empty()))
+}
+
+/// Keywords for the distinct Han glyphs written in `spelling` (one indexed query),
+/// keyed by glyph. Glyphs without a KANJIDIC keyword are omitted.
+pub fn keywords(conn: &Connection, spelling: &str) -> Result<serde_json::Map<String, Value>> {
+    let mut glyphs: Vec<String> = Vec::new();
+    for c in spelling.chars().filter(|&c| is_han(c)) {
+        let g = c.to_string();
+        if !glyphs.contains(&g) {
+            glyphs.push(g);
+        }
+    }
+    let mut out = serde_json::Map::new();
+    if glyphs.is_empty() {
+        return Ok(out);
+    }
+    let mut stmt =
+        conn.prepare_cached("SELECT ch, meanings FROM kanji WHERE ch IN (SELECT value FROM json_each(?1))")?;
+    let mut rows = stmt.query([serde_json::to_string(&glyphs)?])?;
+    while let Some(r) = rows.next()? {
+        if let Some(k) = keyword_of(&r.get::<_, String>(1)?)? {
+            out.insert(r.get(0)?, Value::String(k));
+        }
+    }
+    Ok(out)
+}
+
 /// KANJIDIC fields for one character, as stored.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KanjiDic {
@@ -642,7 +673,7 @@ pub fn card(conn: &Connection, ch: char, kanji_reading: Option<&str>) -> Result<
     }
     let (kanjidic, keyword) = match kd {
         Some((onyomi, kunyomi, tags, meanings, strokes, grade, jlpt, freq)) => {
-            let keyword = first_meaning(&meanings)?;
+            let keyword = keyword_of(&meanings)?;
             let meanings: Vec<String> = serde_json::from_str(&meanings)?;
             (Some(KanjiDic { onyomi, kunyomi, tags, meanings, strokes, grade, jlpt, freq }), keyword)
         }
@@ -1314,5 +1345,32 @@ Vocabulary by estimated word rank (4 of 4):
             s.ends_with(": Unknown — no ranked word aligns a reading to it"),
             "{s}"
         );
+    }
+
+    #[test]
+    fn entry_keywords_match_cards_exact_glyph_distinct() {
+        let conn = Connection::open_in_memory().unwrap();
+        load_lexicon(&conn);
+        conn.execute_batch(SCHEMA).unwrap();
+        import_study_freq(&conn).unwrap();
+        import_reading_mix(&conn, &json!([])).unwrap();
+        let bank = json!([
+            ["小", "", "", "", ["little", "small"], {}],
+            ["少", "", "", "", ["few"], {}],
+            ["空", "", "", "", ["", "sky"], {}]
+        ]);
+        import_kanjidic_bank(&conn, &bank).unwrap();
+        import_kanjivg(&conn, USED_IN_FIXTURE.as_bytes()).unwrap();
+        // Repeated 小 once; ⺌ (kvg:original 小) and unknown 尖 absent; kana and 々 ignored.
+        let k = keywords(&conn, "小少々小⺌尖さ").unwrap();
+        assert_eq!(Value::Object(k.clone()), json!({"小": "little", "少": "few"}));
+        for (g, kw) in &k {
+            let c = card(&conn, g.chars().next().unwrap(), None).unwrap().unwrap();
+            assert_eq!(c.keyword.as_deref(), kw.as_str(), "{g}");
+        }
+        // Empty first meaning: no keyword in either place.
+        assert!(keywords(&conn, "空").unwrap().is_empty());
+        assert_eq!(card(&conn, '空', None).unwrap().unwrap().keyword, None);
+        assert!(keywords(&conn, "ひらがな").unwrap().is_empty());
     }
 }

@@ -225,6 +225,18 @@ fn real_archives_import_and_exact_lookup() {
     assert_eq!(ex["senses"], via["senses"]);
     assert!(matches!(query::entry_json(&conn, 1410590, "待つ", "まった", false), Err(QErr::NotFound(_))));
     assert!(matches!(query::entry_json(&conn, 1, "待つ", "まつ", false), Err(QErr::NotFound(_))));
+    // kanji_keywords: same exact-glyph keyword as the cards, in lookup and entry alike.
+    let kk = query::entry_json(&conn, 1245570, "空港", "くうこう", false).unwrap();
+    assert_eq!(kk["kanji_keywords"], json!({"空": "empty", "港": "harbor"}));
+    assert_eq!(lj("空港", "auto", None, None, None).unwrap()["kanji_keywords"], kk["kanji_keywords"]);
+    for g in ['空', '港'] {
+        let c = jpdbalt::kanji::card(&conn, g, None).unwrap().unwrap();
+        assert_eq!(kk["kanji_keywords"][g.to_string()], json!(c.keyword.unwrap()));
+    }
+    let hito = query::entry_json(&conn, 1580650, "人々", "ひとびと", false).unwrap();
+    assert_eq!(hito["kanji_keywords"], json!({"人": "person"}));
+    assert_eq!(ex["kanji_keywords"], json!({"待": "wait"}));
+    assert_eq!(query::entry_json(&conn, 1000060, "々", "のま", false).unwrap()["kanji_keywords"], json!({}));
     // Kanji: typed card, reading filter by aligned single-character ruby.
     let card = jpdbalt::kanji::card(&conn, '時', Some("とき")).unwrap().unwrap();
     assert!(card.vocabulary.iter().all(|w| w.spelling != "時間"));

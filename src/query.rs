@@ -361,6 +361,7 @@ fn entry_view_json(conn: &Connection, v: &EntryView) -> Result<Value, Error> {
         "inflection": via_json(&v.via),
         "spelling_shares": shares,
         "vocabulary": v.vocabulary.as_ref().map(|w| w.iter().map(vocab_json).collect::<Vec<_>>()),
+        "kanji_keywords": crate::kanji::keywords(conn, &e.spelling)?,
     });
     add_prefix(&mut out, &v.prefix);
     Ok(out)
