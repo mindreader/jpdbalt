@@ -23,6 +23,9 @@
   - A component glyph absent from KANJIDIC is recorded with an empty KANJIDIC column.
   - Comparison is exact after collapsing whitespace.
 
+- **Operator pilot (`--pilot-auth-only`).** This is a one-off exception, valid only for `--glyph 彼`. The capture may come from any page, as long as it has exactly one `https://jpdb.io` URL (exact authority: no port or userinfo) and passes the same strict parsing. Only its `sid=…` pair is used. The captured URL, the other cookie pairs and all captured headers are discarded. The single request goes to `/kanji/%E5%BD%BC`, encoded independently by the tool.
+- **Structure output uses fixed tokens only.** On a failed parse, live runs print only tag and class names from the tool's fixed allowlists, auth flags, and counts of fixed UI labels. Any other site tag or class appears only as `x`.
+
 ## State
 
 Use a dedicated directory outside the checkout, for example `~/.local/state/jpdbalt-keywords`.
@@ -42,6 +45,7 @@ state=~/.local/state/jpdbalt-keywords
 python3 tools/jpdb_keywords.py check-capture --capture ~/bit/jpdb-kanji-req.txt   # offline; prints the glyph
 python3 tools/jpdb_keywords.py live --live --glyph 待 --capture ~/bit/jpdb-kanji-req.txt --state-dir "$state" --db "$db"
 # again for the same glyph: "already_checked=1 …", no capture read, no request
+python3 tools/jpdb_keywords.py live --live --pilot-auth-only --glyph 彼 --capture ~/bit/jpdb-kanji-req.txt --state-dir "$state" --db "$db"   # operator pilot
 python3 tools/jpdb_keywords.py export --state-dir "$state"                        # offline TSV rebuild
 ```
 

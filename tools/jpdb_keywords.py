@@ -56,7 +56,6 @@ UI_LABELS = (
 COMPONENT_SECTIONS = ("Composed of",)
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 NO_TEXT = {"script", "style", "button", "textarea", "select", "option", "template", "noscript"}
-SAFE_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
 
 
 class Fail(Exception):
@@ -132,8 +131,15 @@ def read_private_input(path, limit):
         os.close(fd)
 
 
-def parse_capture_text(text):
-    """(glyph, cookie header value) from a bash-flavor "Copy as cURL" capture."""
+# Operator-authorized pilot: the capture may come from another jpdb.io page and is
+# used only for its `sid` pair; the single request goes to this glyph's page.
+PILOT_GLYPH = "彼"
+
+
+def parse_capture_text(text, auth_only=False):
+    """(glyph, cookie header value) from a bash-flavor "Copy as cURL" capture.
+    With auth_only (pilot), any single https://jpdb.io URL is accepted and discarded
+    (glyph None), and only the `sid` pair is returned."""
     text = text.replace("\\\r\n", " ").replace("\\\n", " ").strip()
     if "\n" in text or "\r" in text or "$'" in text or '^"' in text:
         raise Fail("capture-shape")
@@ -180,10 +186,34 @@ def parse_capture_text(text):
         raise Fail("capture-method")
     if len(urls) != 1:
         raise Fail("capture-url")
-    glyph = parse_kanji_url(urls[0])
+    glyph = None if auth_only else parse_kanji_url(urls[0])
+    if auth_only:
+        check_origin_url(urls[0])
     if len(cookies) != 1:
         raise Fail("capture-cookie")
-    return glyph, validate_cookie(cookies[0])
+    cookie = validate_cookie(cookies[0])
+    return glyph, (sid_pair(cookie) if auth_only else cookie)
+
+
+def check_origin_url(url):
+    """Pilot: the captured URL must be one https URL with authority exactly jpdb.io."""
+    if any(not (0x21 <= ord(c) < 0x7F) for c in url):
+        raise Fail("capture-url")
+    try:
+        u = urllib.parse.urlsplit(url)
+    except ValueError:
+        raise Fail("capture-url") from None
+    if u.scheme != "https" or u.netloc != HOST or not u.path.startswith("/"):
+        raise Fail("capture-url")
+
+
+def sid_pair(cookie):
+    """The single `sid=value` pair of an already validated Cookie value."""
+    pairs = [p.strip() for p in cookie.split(";")]
+    sid = [p for p in pairs if p.partition("=")[0] == SESSION_COOKIE]
+    if len(sid) != 1:
+        raise Fail("capture-cookie")
+    return sid[0]
 
 
 def parse_kanji_url(url):
@@ -220,12 +250,12 @@ def validate_cookie(value):
     return value
 
 
-def load_capture(path):
+def load_capture(path, auth_only=False):
     try:
         text = read_private_input(path, MAX_CAPTURE_BYTES).decode("utf-8")
     except UnicodeDecodeError:
         raise Fail("capture-shape") from None
-    return parse_capture_text(text)
+    return parse_capture_text(text, auth_only)
 
 
 def kanji_path(glyph):
@@ -399,43 +429,67 @@ def parse_page(page, glyph):
     return obs
 
 
+# Only these fixed tokens ever appear in structure output; anything else is "x".
+TAG_ALLOW = {
+    "html", "head", "body", "div", "span", "a", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li",
+    "table", "thead", "tbody", "tr", "td", "th", "form", "input", "button", "img", "svg", "br", "hr",
+    "script", "style", "link", "meta", "title", "nav", "section", "header", "footer", "main", "label",
+    "select", "option", "ruby", "rt", "rp", "i", "b", "strong", "em", "small", "sup", "sub",
+}
+CLASS_ALLOW = {
+    "subsection-label", "subsection", "spelling", "description", "plain", "kanji", "radical", "nav",
+    "container", "result", "vocabulary", "hbox", "vbox", "kind", "keyword", "mnemonic", "composed",
+    "subsection-composed-of-kanji", "subsection-used-in-kanji", "subsection-used-in-vocabulary",
+    "subsection-meanings", "subsection-readings", "subsection-keyword", "subsection-mnemonic",
+    "kanji-component", "kanji-plain", "used-in", "icon-link", "menu", "logo", "nav-item", "nav-items",
+}
+
+
+def token(tag, classes):
+    t = tag if tag in TAG_ALLOW else "x"
+    cls = [c for c in classes if c in CLASS_ALLOW]
+    other = len(classes) - len(cls)
+    return t + "".join("." + c for c in cls) + (f".x{other}" if other else "")
+
+
 def skeleton(node, depth=0, limit=60, out=None):
-    """Tag/class outline of a subtree; text nodes appear only as '#text'."""
+    """Allowlisted tag/class outline of a subtree; text appears only as '#text'."""
     out = [] if out is None else out
     for c in node.children:
         if len(out) >= limit:
             break
         if isinstance(c, str):
             if c.strip():
-                out.append("  " * depth + "#text")
-        else:
-            cls = ".".join(x if SAFE_NAME.match(x) else "?" for x in c.classes)
-            out.append("  " * depth + c.tag + ("." + cls if cls else ""))
+                out.append("  " * min(depth, 12) + "#text")
+        elif depth < 12:
+            out.append("  " * depth + token(c.tag, c.classes))
             skeleton(c, depth + 1, limit, out)
     return out
 
 
 def structure_report(page):
-    """Sanitized structure (no text, labels, hrefs beyond fixed routes) for parser work."""
+    """Allowlisted structure only (no text, labels, hrefs or site names) for parser work."""
     try:
         root = build_tree(page)
     except Fail as f:
         return ["structure: " + f.code]
     counts = {}
     for n in root.walk():
-        cls = [x if SAFE_NAME.match(x) else "?" for x in n.classes] or [""]
-        for c in cls:
-            key = n.tag + ("." + c if c else "")
-            counts[key] = counts.get(key, 0) + 1
+        if n is root:
+            continue
+        t = n.tag if n.tag in TAG_ALLOW else "x"
+        counts[t] = counts.get(t, 0) + 1
+        for c in n.classes:
+            if c in CLASS_ALLOW:
+                counts["." + c] = counts.get("." + c, 0) + 1
     lines = ["auth: " + " ".join(f"{k}={int(v)}" for k, v in auth_flags(root).items())]
     lines.append("ui-labels: " + " ".join(
         f"{lab!r}={len(section_labels(root, lab))}" for lab in UI_LABELS if section_labels(root, lab)))
-    lines.append("tag.class counts: " + " ".join(
-        f"{k}={v}" for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:60]))
+    lines.append("counts: " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     for lab in ("Keyword",) + COMPONENT_SECTIONS:
         for n in section_labels(root, lab)[:1]:
             lines.append(f"section {lab!r} parent outline:")
-            lines.extend("  " + s for s in skeleton(n.parent))
+            lines.extend("  " + x for x in skeleton(n.parent))
     return lines
 
 
@@ -725,6 +779,8 @@ def run(argv, conn_factory=None):
     lv.add_argument("--live", action="store_true", help="required confirmation for the single request")
     lv.add_argument("--glyph", required=True)
     lv.add_argument("--capture", required=True)
+    lv.add_argument("--pilot-auth-only", action="store_true",
+                    help=f"operator pilot: use the capture only for its sid; glyph must be {PILOT_GLYPH}")
     rp = sub.add_parser("replay", help="same comparison from a local synthetic page file")
     rp.add_argument("--glyph", required=True)
     rp.add_argument("--page", required=True)
@@ -767,7 +823,13 @@ def run(argv, conn_factory=None):
         else:
             if not args.live:
                 raise Fail("live-flag-required")
-            glyph, cookie = load_capture(args.capture)
+            if args.pilot_auth_only:
+                if args.glyph != PILOT_GLYPH:
+                    raise Fail("pilot-glyph")
+                _ignored, cookie = load_capture(args.capture, auth_only=True)
+                glyph = PILOT_GLYPH
+            else:
+                glyph, cookie = load_capture(args.capture)
             if glyph != args.glyph:
                 raise Fail("glyph-mismatch")
             page = fetch_page(glyph, cookie, conn_factory)

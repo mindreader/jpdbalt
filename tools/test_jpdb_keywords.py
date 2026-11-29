@@ -210,7 +210,17 @@ class PageTests(Base):
                     self.assertEqual(cm.exception.code, code)
 
     def test_structure_report_is_sanitized(self):
-        text = "\n".join(jk.structure_report(page(keyword="secret-label-xyz")))
+        custom = page(keyword="secret-label-xyz", extra='<div class="user-secret-class"><custom-tag id="me">t</custom-tag></div>')
+        text = "\n".join(jk.structure_report(custom))
+        self.assertNotIn("user-secret-class", text)
+        self.assertNotIn("custom-tag", text)
+        self.assertIn("x=1", text)
+        # Every outline token is built from the fixed allowlists.
+        for line in text.splitlines():
+            if line.startswith("    "):
+                for part in line.strip().split("."):
+                    self.assertTrue(part in jk.TAG_ALLOW or part in jk.CLASS_ALLOW or part == "#text"
+                                    or part == "x" or part.startswith("x"), part)
         self.assertNotIn("secret-label-xyz", text)
         self.assertNotIn("synthetic", text)
         self.assertIn("auth: login=0 settings=1 logout=1", text)
@@ -377,6 +387,67 @@ class LiveTests(Base):
         (r, conn) = self.live(FakeResp(body=page().encode()))
         self.assertEqual((r[2], conn.requests), ("state-invalid", []))
         self.assertEqual((self.state / "state.json").read_bytes(), before)
+
+    def pilot(self, resp, glyph="彼", cap=None):
+        if cap is not None:
+            self.cap.write_text(cap)
+        conns = []
+
+        def factory():
+            c = FakeConn(resp)
+            conns.append(c)
+            return c
+        argv = ["live", "--live", "--pilot-auth-only", "--glyph", glyph, "--capture", str(self.cap),
+                "--state-dir", str(self.state), "--db", str(self.db)]
+        return self.run_cli(*argv, conn_factory=factory), conns
+
+    def test_pilot_sends_only_sid_to_fixed_target_once(self):
+        cap = capture(url="https://jpdb.io/vocabulary/1234567/abc/defg?lang=english#a",
+                      cookie_opt="-b 'theme=dark; sid=synthetic0123; other=zz'",
+                      extra="-H 'x-secret: keepme' -H 'referer: https://jpdb.io/elsewhere' ")
+        (code, out, err), conns = self.pilot(FakeResp(body=page(components=None).encode()), cap=cap)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(conns), 1)
+        self.assertEqual(len(conns[0].requests), 1)
+        method, path, headers = conns[0].requests[0]
+        self.assertEqual((method, path), ("GET", "/kanji/%E5%BD%BC"))
+        self.assertEqual(headers["Cookie"], "sid=synthetic0123")
+        sent = json.dumps(headers)
+        for leaked in ("theme", "other=zz", "keepme", "vocabulary", "lang=", "elsewhere", "1234567"):
+            self.assertNotIn(leaked, sent)
+        self.assertNotIn("synthetic0123", out + err)
+        self.assertEqual(set(self.load()["checked"]), {"彼"})
+
+    def test_pilot_fails_closed_before_network(self):
+        resp = FakeResp(body=page().encode())
+        cases = [
+            ("pilot-glyph", "待", capture()),
+            ("capture-url", "彼", capture(url="https://evil.example/kanji/%E5%BD%BC")),
+            ("capture-url", "彼", capture(url="https://jpdb.io.evil/x")),
+            ("capture-url", "彼", capture(url="https://user@jpdb.io/x")),
+            ("capture-url", "彼", capture(url="https://jpdb.io:444/x")),
+            ("capture-url", "彼", capture(url="http://jpdb.io/x")),
+            ("capture-cookie", "彼", capture(cookie_opt="-b 'theme=dark'")),
+            ("capture-cookie", "彼", capture(cookie_opt="")),
+            ("capture-method", "彼", capture(extra="-X POST ")),
+        ]
+        for code, glyph, cap in cases:
+            with self.subTest(code=code, cap=cap[:50]):
+                (r, conns) = self.pilot(resp, glyph=glyph, cap=cap)
+                self.assertEqual((r[0], r[2], conns), (1, code, []))
+        self.assertFalse(self.state.exists())
+
+    def test_pilot_failure_single_attempt_no_write(self):
+        for resp, code in ((FakeResp(302, headers={"location": "/login"}), "http-status"),
+                           (FakeResp(body=page(nav='<a href="/login">x</a>').encode()), "auth-unproven"),
+                           (FakeResp(body=page().replace("Keyword", "Other").encode()), "page-shape")):
+            with self.subTest(code=code):
+                cap = capture(url="https://jpdb.io/vocabulary/1/a/b?lang=english#a")
+                (r, conns) = self.pilot(resp, cap=cap)
+                self.assertEqual(r[2], code)
+                self.assertEqual(sum(len(c.requests) for c in conns), 1)
+                self.assertFalse(self.state.exists())
+                self.assertNotIn("synthetic", r[1])
 
     def test_bad_responses_write_nothing(self):
         for resp, code in ((FakeResp(302, headers={"location": "/login"}), "http-status"),
