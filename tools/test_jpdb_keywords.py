@@ -41,13 +41,17 @@ def tearDownModule():
 
 
 def page(keyword="synthetic-wait", components=(("彳", "synthetic-step"), ("寺", "synthetic-temple")),
-         nav='<a href="/settings">Settings</a><a href="/logout">Logout</a>', extra=""):
+         nav='<a href="/settings">Settings</a><a href="/logout">Logout</a>', extra="", glyph=GLYPH,
+         ident="title"):
     items = "".join(
         f'<div><div class="spelling"><a class="plain" href="/kanji/{g}#a">{g}</a></div>'
         f'<div class="description">{d}</div></div>' for g, d in (components or ()))
     comp = (f'<div class="subsection-composed-of-kanji"><h6 class="subsection-label">Composed of</h6>'
             f'<div class="subsection">{items}</div></div>') if components is not None else ""
-    return (f"<!DOCTYPE html><html><head><title>t</title><script>var x='<b>';</script></head><body>"
+    head = {"title": f"<title>{glyph} – synthetic</title>",
+            "canonical": f'<title>x</title><link rel="canonical" href="https://jpdb.io{jk.kanji_path(glyph)}">',
+            "none": "<title>x</title>"}[ident]
+    return (f"<!DOCTYPE html><html><head>{head}<script>var x='<b>';</script></head><body>"
             f'<div class="nav">{nav}</div><div class="kanji">'
             f'<h6 class="subsection-label">Keyword</h6><div class="subsection">{keyword}</div>'
             f"{comp}{extra}</div></body></html>")
@@ -259,7 +263,7 @@ class StateTests(Base):
         self.assertEqual(set(s["differences"]), {"彳"}, "unobserved 彳 preserved, matching ones cleared")
         # A component is never marked checked; an equal page still records the requested glyph.
         self.assertNotIn("寺", s["checked"])
-        code, out, _ = self.replay(page(keyword="little", components=None), glyph="小")
+        code, out, _ = self.replay(page(keyword="little", components=None, glyph="小"), glyph="小")
         self.assertIn("differences=0 changed=1 checked_total=2", out)
 
     def test_preserves_unrelated_and_rejects_bad_state(self):
@@ -402,7 +406,7 @@ class LiveTests(Base):
         self.assertEqual(snapshot, {n: (self.state / n).read_bytes() for n in snapshot})
 
     def test_unchecked_glyph_with_bad_state_or_held_lock_never_requests(self):
-        self.replay(page(keyword="little", components=None), glyph="小")
+        self.replay(page(keyword="little", components=None, glyph="小"), glyph="小")
         sd = jk.StateDir(str(self.state), create=False)
         try:
             sd.lock()
@@ -433,7 +437,7 @@ class LiveTests(Base):
         cap = capture(url="https://jpdb.io/vocabulary/1234567/abc/defg?lang=english#a",
                       cookie_opt="-b 'theme=dark; sid=synthetic0123; other=zz'",
                       extra="-H 'x-secret: keepme' -H 'referer: https://jpdb.io/elsewhere' ")
-        (code, out, err), conns = self.pilot(FakeResp(body=page(components=None).encode()), cap=cap)
+        (code, out, err), conns = self.pilot(FakeResp(body=page(components=None, glyph="彼").encode()), cap=cap)
         self.assertEqual(code, 0, err)
         self.assertEqual(len(conns), 1)
         self.assertEqual(len(conns[0].requests), 1)
@@ -468,7 +472,7 @@ class LiveTests(Base):
     def test_pilot_failure_single_attempt_no_write(self):
         for resp, code in ((FakeResp(302, headers={"location": "/login"}), "http-status"),
                            (FakeResp(body=page(nav='<a href="/login">x</a>').encode()), "auth-unproven"),
-                           (FakeResp(body=page().replace("Keyword", "Other").encode()), "page-shape")):
+                           (FakeResp(body=page(glyph="彼").replace("Keyword", "Other").encode()), "page-shape")):
             with self.subTest(code=code):
                 cap = capture(url="https://jpdb.io/vocabulary/1/a/b?lang=english#a")
                 (r, conns) = self.pilot(resp, cap=cap)
@@ -528,7 +532,7 @@ def batch_db(path):
     c.close()
 
 
-class BatchTests(Base):
+class BatchBase(Base):
     def setUp(self):
         super().setUp()
         self.db = self.root / "batch.sqlite"
@@ -552,14 +556,18 @@ class BatchTests(Base):
                     if fail_at is not None and len(test.conns) == fail_at:
                         self.resp = fail
                     else:
-                        self.resp = FakeResp(body=page(keyword=f"kw-{g}", components=None).encode())
+                        self.resp = FakeResp(body=page(keyword=f"kw-{g}", components=None, glyph=g).encode())
             c = Conn(None)
             self.conns.append(c)
             return c
         return factory
 
-    def batch(self, *extra, factory=None):
+    OP = ("--operation", "test-op", "--operation-limit", "100")
+
+    def batch(self, *extra, factory=None, op=True):
         argv = ["batch", "--state-dir", str(self.state), "--db", str(self.db), *extra]
+        if "--live" in extra and op:
+            argv += [*self.OP, "--retain-dir", str(self.root / "retain")]
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
@@ -572,6 +580,7 @@ class BatchTests(Base):
     def requested(self):
         return [jk.urllib.parse.unquote(c.requests[0][1][len("/kanji/"):]) for c in self.conns]
 
+class BatchTests(BatchBase):
     def test_offline_preview_is_coverage_first_and_touches_nothing(self):
         self.cap.unlink()
         code, out, err = self.batch("--limit", "5")
@@ -693,10 +702,192 @@ class BatchTests(Base):
         self.assertIn("known=2 checked=1 unresolved=0", out)
         self.batch("--live", "--capture", str(self.cap), "--limit", "1", factory=self.respond())
         s = self.load()
-        self.assertEqual(s["version"], 2)
+        self.assertEqual(s["version"], 3)
         self.assertEqual(s["known"]["彼"], {"jpdb": None})
         self.assertEqual(s["known"]["皮"], {"jpdb": "skin-x"})
         self.assertNotIn("彼", self.requested())
+
+
+class OperationTests(BatchBase):
+    """a40: operation-wide budget, durable reservations, diagnostic re-fetch, retained
+    responses bound to reservation + glyph + sha256, offline reconcile."""
+
+    def setUp(self):
+        super().setUp()
+        self.retain = self.root / "retain"
+
+    def state_with_unresolved(self, g="休"):
+        self.state.mkdir(mode=0o700)
+        self.state.chmod(0o700)
+        s = jk.empty_state()
+        s["version"] = 2
+        del s["skipped"], s["operations"]
+        s["attempts"][g] = {"at": "2026-11-29T14:00:00Z"}
+        s["last_attempt_at"] = jk.fmt_time(self.clock.time() - 5)
+        s["progress"]["slots"] = 3
+        f = self.state / "state.json"
+        f.write_text(json.dumps(s))
+        f.chmod(0o600)
+
+    def op_args(self, limit="100"):
+        return ["--operation", "test-op", "--operation-limit", limit, "--retain-dir", str(self.retain)]
+
+    def diagnose(self, g="休", factory=None, limit="100"):
+        argv = ["diagnose", "--live", "--glyph", g, "--capture", str(self.cap), "--state-dir", str(self.state),
+                "--db", str(self.db), *self.op_args(limit)]
+        return self._run(argv, factory)
+
+    def reconcile(self, g="休", *extra):
+        argv = ["reconcile", "--glyph", g, "--state-dir", str(self.state), "--db", str(self.db),
+                "--operation", "test-op", "--retain-dir", str(self.retain), *extra]
+        return self._run(argv, None)
+
+    def _run(self, argv, factory):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = jk.run(argv, factory, self.clock)
+            except jk.Fail as f:
+                code = 1
+                err.write(f.code)
+        return code, out.getvalue(), err.getvalue()
+
+    def serve(self, body):
+        def factory():
+            c = FakeConn(FakeResp(body=body.encode()))
+            self.conns.append(c)
+            return c
+        return factory
+
+    def test_budget_is_operation_wide_and_counts_failures(self):
+        code, out, err = self.batch("--live", "--capture", str(self.cap), "--limit", "3",
+                                    factory=self.respond(fail_at=2, fail=FakeResp(500)), op=False)
+        self.assertEqual(err, "operation-required")
+        self.assertEqual(self.conns, [])
+        argv = ("--live", "--capture", str(self.cap), "--limit", "3")
+        self._run(["batch", "--state-dir", str(self.state), "--db", str(self.db), *argv, *self.op_args("4")],
+                  self.respond(fail_at=2, fail=FakeResp(500)))
+        s = self.load()
+        self.assertEqual(s["operations"]["test-op"], {"limit": 4, "used": 2, "diagnostic_used": False})
+        self.conns.clear()
+        r = self._run(["batch", "--state-dir", str(self.state), "--db", str(self.db), *argv, *self.op_args("4")],
+                      self.respond())
+        self.assertEqual((r[0], len(self.conns)), (0, 2))
+        self.assertIn("budget_used=4 budget_limit=4", r[1])
+        self.conns.clear()
+        r = self._run(["batch", "--state-dir", str(self.state), "--db", str(self.db), *argv, *self.op_args("4")],
+                      self.respond())
+        self.assertEqual((r[2], self.conns), ("budget-exhausted", []))
+        r = self._run(["batch", "--state-dir", str(self.state), "--db", str(self.db), *argv, *self.op_args("9")],
+                      self.respond())
+        self.assertEqual((r[2], self.conns), ("operation-mismatch", []))
+
+    def test_interrupted_reservation_is_counted_and_never_reissued(self):
+        def crash():
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            jk.run(["batch", "--state-dir", str(self.state), "--db", str(self.db), "--live", "--capture",
+                    str(self.cap), "--limit", "3", *self.op_args()], crash, self.clock)
+        s = self.load()
+        (g, att), = s["attempts"].items()
+        self.assertEqual((att["operation"], s["operations"]["test-op"]["used"]), ("test-op", 1))
+        self.batch("--live", "--capture", str(self.cap), "--limit", "2", factory=self.respond())
+        self.assertNotIn(g, self.requested())
+        self.assertEqual(self.load()["operations"]["test-op"]["used"], 3)
+
+    def test_diagnostic_refetch_once_success(self):
+        self.state_with_unresolved()
+        code, out, err = self.diagnose(factory=self.serve(page(keyword="kw", components=None, glyph="休")))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.clock.sleeps, [25.0], "spacing from persisted last attempt")
+        self.assertEqual(self.conns[0].requests[0][1], jk.kanji_path("休"))
+        self.assertEqual(self.conns[0].requests[0][2]["Cookie"], "sid=synthetic0123")
+        s = self.load()
+        self.assertIn("休", s["checked"])
+        self.assertEqual(s["attempts"], {})
+        self.assertEqual(s["operations"]["test-op"], {"limit": 100, "used": 1, "diagnostic_used": True})
+        self.conns.clear()
+        self.assertEqual(self.diagnose()[2], "diagnostic-target")
+        self.assertEqual(self.conns, [])
+
+    def test_diagnostic_variant_retained_bound_and_reconciled_offline(self):
+        self.state_with_unresolved()
+        variant = page(keyword="kw", components=None, glyph="休").replace("subsection-label", "variant-label")
+        code, out, err = self.diagnose(factory=self.serve(variant))
+        self.assertEqual((code, err), (1, "page-shape"))
+        self.assertNotIn("kw", out)
+        s = self.load()
+        att = s["attempts"]["休"]
+        self.assertEqual(att["operation"], "test-op")
+        f = self.retain / f"{att['reservation']}.html"
+        self.assertEqual(att["sha256"], jk.hashlib.sha256(f.read_bytes()).hexdigest())
+        self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.retain.stat().st_mode), 0o700)
+        self.assertTrue(s["operations"]["test-op"]["diagnostic_used"])
+        # No second diagnostic, ever.
+        self.conns.clear()
+        self.assertEqual(self.diagnose()[2], "diagnostic-target")
+        self.assertEqual(self.conns, [])
+        # Unrepaired parser: reconcile still fails, nothing changes.
+        self.assertEqual(self.reconcile()[2], "page-shape")
+        self.assertTrue(f.exists())
+        # "Repair" (here: parser that understands the variant) → offline checkpoint, file removed.
+        real = jk.section_labels
+        jk.section_labels = lambda root, label: [n for n in root.walk()
+                                                 if "variant-label" in n.classes and n.text() == label]
+        try:
+            code, out, err = self.reconcile()
+        finally:
+            jk.section_labels = real
+        self.assertEqual(code, 0, err)
+        s = self.load()
+        self.assertIn("休", s["checked"])
+        self.assertEqual((s["attempts"], f.exists()), ({}, False))
+        self.assertEqual(s["known"]["休"], {"jpdb": "kw"})
+
+    def test_reconcile_rejects_tampered_spoofed_and_unbound(self):
+        self.state_with_unresolved()
+        self.assertEqual(self.reconcile()[2], "retain-binding", "original attempt has no retained response")
+        spoof = page(keyword="kw", components=None, glyph="人").replace("subsection-label", "variant-label")
+        self.diagnose(factory=self.serve(spoof))
+        att = self.load()["attempts"]["休"]
+        f = self.retain / f"{att['reservation']}.html"
+        # Identity of another glyph is rejected even with a repaired parser.
+        real = jk.section_labels
+        jk.section_labels = lambda root, label: [n for n in root.walk()
+                                                 if "variant-label" in n.classes and n.text() == label]
+        try:
+            self.assertEqual(self.reconcile()[2], "identity-unproven")
+            self.assertEqual(self.reconcile("人")[2], "retain-binding")
+            data = f.read_bytes()
+            f.write_bytes(data.replace(b"\xe4\xba\xba", "休".encode()))
+            self.assertEqual(self.reconcile()[2], "retain-binding", "content hash mismatch")
+        finally:
+            jk.section_labels = real
+        self.assertIn("休", self.load()["attempts"])
+
+    def test_identity_required_on_live_pages(self):
+        body = page(keyword="kw", components=None, glyph="人")  # another glyph's page
+        code, out, err = self.batch("--live", "--capture", str(self.cap), "--limit", "1",
+                                    factory=self.respond(fail_at=1, fail=FakeResp(body=body.encode())))
+        self.assertEqual(err, "identity-unproven")
+        att = next(iter(self.load()["attempts"].values()))
+        self.assertIn("sha256", att, "first variant response retained for offline diagnosis")
+        self.assertEqual(jk.parse_page(page(glyph="待", ident="canonical"), "待")[0][0], "待")
+        with self.assertRaises(jk.Fail) as cm:
+            jk.parse_page(page(glyph="待", ident="none"), "待")
+        self.assertEqual(cm.exception.code, "identity-unproven")
+
+    def test_skip_absent_only_when_proven(self):
+        self.state_with_unresolved()
+        no_kw = page(keyword="kw", components=None, glyph="休").replace(">Keyword<", ">Other<")
+        self.diagnose(factory=self.serve(no_kw))
+        code, out, err = self.reconcile("休", "--skip-absent")
+        self.assertEqual(code, 0, err)
+        s = self.load()
+        self.assertEqual(s["skipped"]["休"]["reason"], "keyword-absent")
+        self.assertNotIn("休", s["checked"])
+        self.assertNotIn("休", [p["glyph"] for p in jk.plan_batch(s, jk.load_candidates(sqlite3.connect(self.db)), 25)])
 
 
 if __name__ == "__main__":

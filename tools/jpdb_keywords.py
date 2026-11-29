@@ -18,6 +18,7 @@ import argparse
 import copy
 import datetime
 import fcntl
+import hashlib
 import html.parser
 import http.client
 import json
@@ -42,7 +43,7 @@ MAX_NODES = 200_000
 MAX_LABEL_CHARS = 200
 SESSION_COOKIE = "sid"
 STATE_FORMAT = "jpdbalt-keywords"
-STATE_VERSION = 2
+STATE_VERSION = 3
 STATE_NAME = "state.json"
 TSV_NAME = "differences.tsv"
 LOCK_NAME = "lock"
@@ -335,11 +336,11 @@ def fetch_page(glyph, cookie, conn_factory=None):
 # ---------- page parsing (in memory only) ----------
 
 class Node:
-    __slots__ = ("tag", "classes", "id", "href", "children", "parent")
+    __slots__ = ("tag", "classes", "id", "href", "children", "parent", "meta")
 
-    def __init__(self, tag, classes=(), id_=None, href=None, parent=None):
+    def __init__(self, tag, classes=(), id_=None, href=None, parent=None, meta=None):
         self.tag, self.classes, self.id, self.href = tag, tuple(classes), id_, href
-        self.children, self.parent = [], parent
+        self.children, self.parent, self.meta = [], parent, meta or {}
 
     def elements(self):
         return [c for c in self.children if isinstance(c, Node)]
@@ -375,9 +376,10 @@ class TreeBuilder(html.parser.HTMLParser):
             raise Fail("page-too-complex")
         a = {}
         for k, v in attrs:
-            if k in ("class", "id", "href", "action") and k not in a:
+            if k in ("class", "id", "href", "action", "rel", "property", "content", "name") and k not in a:
                 a[k] = v or ""
-        node = Node(tag, a.get("class", "").split(), a.get("id"), a.get("href", a.get("action")), self.stack[-1])
+        meta = {k: a[k] for k in ("rel", "property", "content", "name") if k in a} if tag in ("link", "meta") else None
+        node = Node(tag, a.get("class", "").split(), a.get("id"), a.get("href", a.get("action")), self.stack[-1], meta)
         self.stack[-1].children.append(node)
         if tag not in VOID:
             self.stack.append(node)
@@ -419,12 +421,49 @@ def section_labels(root, label):
     return [n for n in root.walk() if "subsection-label" in n.classes and n.text() == label]
 
 
-def parse_page(page, glyph):
-    """[(glyph, label, role)] for the page keyword and immediate components."""
-    root = build_tree(page)
+def _same_kanji_url(href, glyph):
+    try:
+        u = urllib.parse.urlsplit(href)
+    except ValueError:
+        return False
+    if u.netloc not in ("", HOST) or (u.scheme not in ("", "https")):
+        return False
+    return u.path in (kanji_path(glyph), "/kanji/" + glyph)
+
+
+def identity_signals(root, glyph):
+    """Independent markup evidence that this page is `glyph`'s kanji page."""
+    titles = [n for n in root.walk() if n.tag == "title"]
+    title = titles[0].text() if len(titles) == 1 else ""
+    canon = [n for n in root.walk() if n.tag == "link" and "canonical" in n.meta.get("rel", "").split()]
+    og = [n for n in root.walk() if n.tag == "meta" and n.meta.get("property") == "og:url"]
+    return {
+        "title": bool(title) and title.split()[0] == glyph if title.split() else False,
+        "canonical": len(canon) == 1 and _same_kanji_url(canon[0].href or "", glyph),
+        "og_url": len(og) == 1 and _same_kanji_url(og[0].meta.get("content", ""), glyph),
+    }
+
+
+IDENTITY_SIGNALS = ("title", "canonical", "og_url")
+
+
+def require_identity(root, glyph):
+    sig = identity_signals(root, glyph)
+    if not any(sig[k] for k in IDENTITY_SIGNALS):
+        raise Fail("identity-unproven")
+
+
+def check_auth(root):
     a = auth_flags(root)
     if a["login"] or not (a["settings"] or a["logout"]):
         raise Fail("auth-unproven")
+
+
+def parse_page(page, glyph):
+    """[(glyph, label, role)] for the page keyword and immediate components."""
+    root = build_tree(page)
+    check_auth(root)
+    require_identity(root, glyph)
     heads = section_labels(root, "Keyword")
     if len(heads) != 1:
         raise Fail("page-shape")
@@ -678,12 +717,16 @@ class StateDir:
 
 
 TIME_FMT = "%Y-%m-%dT%H:%M:%SZ"
-STATE_KEYS = {"format", "version", "checked", "differences", "known", "attempts", "last_attempt_at", "progress"}
+STATE_KEYS = {"format", "version", "checked", "differences", "known", "attempts", "last_attempt_at", "progress",
+              "skipped", "operations"}
+OP_NAME = re.compile(r"^[a-z0-9-]{1,32}$")
+HEX = re.compile(r"^[0-9a-f]+$")
 
 
 def empty_state():
     return {"format": STATE_FORMAT, "version": STATE_VERSION, "checked": {}, "differences": {},
-            "known": {}, "attempts": {}, "last_attempt_at": None, "progress": {"slots": 0}}
+            "known": {}, "attempts": {}, "last_attempt_at": None, "progress": {"slots": 0},
+            "skipped": {}, "operations": {}}
 
 
 def parse_time(v):
@@ -710,6 +753,29 @@ def _at_ok(v):
     return isinstance(v, dict) and set(v) == {"at"} and isinstance(v["at"], str) and parse_time(v["at"]) is not None
 
 
+def _attempt_ok(v):
+    """{"at"} plus optional reservation binding: operation, reservation id, response sha256."""
+    if not isinstance(v, dict) or "at" not in v or not set(v) <= {"at", "operation", "reservation", "sha256"}:
+        return False
+    if not (isinstance(v["at"], str) and parse_time(v["at"]) is not None):
+        return False
+    if "operation" in v and not (isinstance(v["operation"], str) and OP_NAME.match(v["operation"])):
+        return False
+    if "reservation" in v and not (isinstance(v["reservation"], str) and HEX.match(v["reservation"])
+                                   and len(v["reservation"]) == 24):
+        return False
+    if "sha256" in v and not (isinstance(v["sha256"], str) and HEX.match(v["sha256"]) and len(v["sha256"]) == 64
+                              and "reservation" in v):
+        return False
+    return ("operation" in v) == ("reservation" in v)
+
+
+def _op_ok(v):
+    return (isinstance(v, dict) and set(v) == {"limit", "used", "diagnostic_used"}
+            and type(v["limit"]) is int and type(v["used"]) is int and 0 <= v["used"] <= v["limit"]
+            and isinstance(v["diagnostic_used"], bool))
+
+
 def validate_state(s):
     """State v2. `checked`: fetched pages; `differences`: glyph → JPDB vs KANJIDIC;
     `known`: every observed glyph → JPDB label (None = matched KANJIDIC, label not
@@ -718,7 +784,8 @@ def validate_state(s):
     `progress.slots`: batch requests made (drives the every-fifth rare slot)."""
     ok = (isinstance(s, dict) and set(s) == STATE_KEYS and s["format"] == STATE_FORMAT
           and s["version"] == STATE_VERSION
-          and all(isinstance(s[k], dict) for k in ("checked", "differences", "known", "attempts", "progress")))
+          and all(isinstance(s[k], dict)
+                  for k in ("checked", "differences", "known", "attempts", "progress", "skipped", "operations")))
     if ok:
         ok = (set(s["progress"]) == {"slots"} and type(s["progress"]["slots"]) is int and s["progress"]["slots"] >= 0
               and (s["last_attempt_at"] is None or (isinstance(s["last_attempt_at"], str)
@@ -727,7 +794,13 @@ def validate_state(s):
         for g, v in s["checked"].items():
             ok = ok and single_han(g) and _at_ok(v)
         for g, v in s["attempts"].items():
-            ok = ok and single_han(g) and _at_ok(v) and g not in s["checked"]
+            ok = ok and single_han(g) and _attempt_ok(v) and g not in s["checked"]
+        for g, v in s["skipped"].items():
+            ok = (ok and single_han(g) and isinstance(v, dict) and set(v) == {"at", "reason"}
+                  and v["reason"] == "keyword-absent" and _at_ok({"at": v["at"]})
+                  and g not in s["checked"] and g not in s["attempts"])
+        for name, v in s["operations"].items():
+            ok = ok and isinstance(name, str) and bool(OP_NAME.match(name)) and _op_ok(v)
         for g, v in s["known"].items():
             ok = ok and valid_glyph(g) and isinstance(v, dict) and set(v) == {"jpdb"} and _label_ok(v["jpdb"], True)
         for g, v in s["differences"].items():
@@ -736,6 +809,14 @@ def validate_state(s):
     if not ok:
         raise Fail("state-invalid")
     return s
+
+
+def migrate_v2(s):
+    """v2 → v3: adds empty `skipped` and `operations`; v2 attempts carry only `at`."""
+    if not isinstance(s, dict) or s.get("version") != 2:
+        raise Fail("state-invalid")
+    new = dict(s, version=STATE_VERSION, skipped={}, operations={})
+    return validate_state(new)
 
 
 def migrate_v1(s):
@@ -747,6 +828,7 @@ def migrate_v1(s):
     if not ok:
         raise Fail("state-invalid")
     new = empty_state()
+    new["version"] = STATE_VERSION
     new["checked"] = s["checked"]
     new["differences"] = s["differences"]
     for g in s["checked"]:
@@ -768,6 +850,8 @@ def load_state(sd):
         raise Fail("state-invalid") from None
     if isinstance(s, dict) and s.get("version") == 1:
         return migrate_v1(s)
+    if isinstance(s, dict) and s.get("version") == 2:
+        return migrate_v2(s)
     return validate_state(s)
 
 
@@ -892,7 +976,7 @@ def plan_batch(state, cands, limit):
     continue from persisted progress; every fifth slot takes a rare/unranked glyph
     when one is available. Checked and unresolved glyphs are never selected."""
     seen = set(state["known"])
-    excluded = set(state["checked"]) | set(state["attempts"])
+    excluded = set(state["checked"]) | set(state["attempts"]) | set(state["skipped"])
     pool = {g: c for g, c in cands.items() if g not in excluded}
     plan = []
     slot = state["progress"]["slots"]
@@ -947,49 +1031,37 @@ def run_batch(args, state_dir, conn, conn_factory, clock):
             state = empty_state()
         print("\n".join(batch_preview(state, cands, plan_batch(state, cands, args.limit))))
         return 0
+    op, op_limit = op_args(args)
     _ignored, sid = load_capture(args.capture, auth_only=True)
-    if conn_factory is None:
-        ctx = tls_context()
-
-        def conn_factory():
-            return http.client.HTTPSConnection(HOST, 443, timeout=TIMEOUT_S, context=ctx)
+    conn_factory = conn_factory or real_transport()
     stats = {"attempted": 0, "succeeded": 0, "new_differences": 0}
     sd = StateDir(state_dir, create=True)
     error = None
     try:
         sd.lock()  # held for the whole run
         state = load_state(sd)
-        plan = plan_batch(state, cands, args.limit)
+        plan = plan_batch(state, cands, min(args.limit, budget_left(state, op, op_limit)))
+        if not plan:
+            raise Fail("budget-exhausted" if budget_left(state, op, op_limit) == 0 else "nothing-to-do")
         last_mono = None
         for p in plan:
             g = p["glyph"]
-            # Spacing: monotonic within the run; persisted wall time across runs (a
-            # clock that moved backwards, or an unparsable gap, waits the full period).
-            if last_mono is not None:
-                wait = SPACING_S - (clock.monotonic() - last_mono)
-            elif state["last_attempt_at"] is not None:
-                gap = clock.time() - parse_time(state["last_attempt_at"])
-                wait = SPACING_S - gap if gap >= 0 else SPACING_S
-            else:
-                wait = 0.0
-            if wait > 0:
-                clock.sleep(wait)
-            # Durable attempt record before the request; a failed write stops here.
-            state = copy.deepcopy(state)
-            state["attempts"][g] = {"at": fmt_time(clock.time())}
-            state["last_attempt_at"] = state["attempts"][g]["at"]
-            state["progress"]["slots"] = p["slot"]
-            try:
-                sd.replace(STATE_NAME, encode_state(state))
-            except OSError:
-                raise Fail("state-write") from None
+            wait_spacing(state, clock, last_mono)
+            state, rid = reserve(sd, state, g, op, op_limit, clock, slot=p["slot"])
             last_mono = clock.monotonic()
             stats["attempted"] += 1
             try:
                 page = fetch_page(g, sid, conn_factory)
+            except Fail as f:
+                error = f
+                break
+            try:
                 obs = parse_page(page, g)
             except Fail as f:
                 error = f
+                if f.code in RETAINABLE:
+                    state = retain(sd, state, g, rid, page, args.retain_dir)
+                    print("\n".join(structure_report(page)))
                 break
             del page
             r = commit(state_dir, g, obs, conn, sd)
@@ -997,13 +1069,196 @@ def run_batch(args, state_dir, conn, conn_factory, clock):
             stats["succeeded"] += 1
             stats["new_differences"] += r["differences"]
         stats.update(known_total=len(state["known"]), checked_total=len(state["checked"]),
-                     differences_total=len(state["differences"]), unresolved_total=len(state["attempts"]))
+                     differences_total=len(state["differences"]), unresolved_total=len(state["attempts"]),
+                     budget_used=state["operations"][op]["used"], budget_limit=op_limit)
     finally:
         sd.close()
     report(stats)
     if error is not None:
         raise error
     return 0
+
+
+# ---------- operation budget, reservations and retained responses ----------
+
+# Parse failures whose response is kept privately for offline repair. Auth failures
+# and transport errors are never retained.
+RETAINABLE = {"page-shape", "identity-unproven", "label-invalid", "label-conflict", "component-glyph"}
+
+
+def op_args(args):
+    op, limit = args.operation, args.operation_limit
+    if not op or not OP_NAME.match(op) or limit is None or not 1 <= limit <= 10_000:
+        raise Fail("operation-required")
+    if not args.retain_dir:
+        raise Fail("retain-dir-required")
+    return op, limit
+
+
+def real_transport():
+    ctx = tls_context()  # fails before network when no CA is available
+
+    def factory():
+        return http.client.HTTPSConnection(HOST, 443, timeout=TIMEOUT_S, context=ctx)
+    return factory
+
+
+def budget_left(state, op, limit):
+    cur = state["operations"].get(op)
+    if cur is not None and cur["limit"] != limit:
+        raise Fail("operation-mismatch")
+    return limit - (cur["used"] if cur else 0)
+
+
+def wait_spacing(state, clock, last_mono):
+    """>= SPACING_S between request starts: monotonic within a process, persisted wall
+    time across processes (a backwards clock waits the full period)."""
+    if last_mono is not None:
+        wait = SPACING_S - (clock.monotonic() - last_mono)
+    elif state["last_attempt_at"] is not None:
+        gap = clock.time() - parse_time(state["last_attempt_at"])
+        wait = SPACING_S - gap if gap >= 0 else SPACING_S
+    else:
+        wait = 0.0
+    if wait > 0:
+        clock.sleep(wait)
+
+
+def reserve(sd, state, g, op, limit, clock, slot=None, diagnostic=False):
+    """Durably count one request against the operation budget before it is sent. The
+    attempt stays unresolved until a successful checkpoint; a reservation is never
+    reissued, whatever the outcome."""
+    if budget_left(state, op, limit) < 1:
+        raise Fail("budget-exhausted")
+    new = copy.deepcopy(state)
+    cur = new["operations"].setdefault(op, {"limit": limit, "used": 0, "diagnostic_used": False})
+    if diagnostic:
+        if cur["diagnostic_used"]:
+            raise Fail("diagnostic-used")
+        cur["diagnostic_used"] = True
+    cur["used"] += 1
+    now = fmt_time(clock.time())
+    rid = secrets.token_hex(12)
+    prev = new["attempts"].get(g, {})
+    new["attempts"][g] = {"at": prev.get("at", now), "operation": op, "reservation": rid}
+    new["last_attempt_at"] = now
+    if slot is not None:
+        new["progress"]["slots"] = slot
+    try:
+        sd.replace(STATE_NAME, encode_state(new))
+    except OSError:
+        raise Fail("state-write") from None
+    return new, rid
+
+
+def retain(sd, state, g, rid, page, retain_dir):
+    """Keep the response privately (0600 in a 0700 dir outside the checkout), bound in
+    state to operation, reservation, glyph and sha256."""
+    body = page.encode("utf-8")
+    rd = StateDir(state_dir_path(retain_dir), create=True)
+    try:
+        rd.replace(f"{rid}.html", body)
+    except OSError:
+        raise Fail("retain-write") from None
+    finally:
+        rd.close()
+    new = copy.deepcopy(state)
+    att = new["attempts"][g]
+    if att.get("reservation") != rid:
+        raise Fail("retain-binding")
+    att["sha256"] = hashlib.sha256(body).hexdigest()
+    try:
+        sd.replace(STATE_NAME, encode_state(new))
+    except OSError:
+        raise Fail("state-write") from None
+    return new
+
+
+def run_diagnose(args, state_dir, conn, conn_factory, clock):
+    """The one authorized diagnostic re-fetch of an original unresolved attempt."""
+    if not args.live:
+        raise Fail("live-flag-required")
+    op, op_limit = op_args(args)
+    g = args.glyph
+    _ignored, sid = load_capture(args.capture, auth_only=True)
+    conn_factory = conn_factory or real_transport()
+    sd = StateDir(state_dir, create=False)
+    try:
+        sd.lock()
+        state = load_state(sd)
+        att = state["attempts"].get(g)
+        if att is None or "reservation" in att:
+            raise Fail("diagnostic-target")
+        if state["operations"].get(op, {}).get("diagnostic_used"):
+            raise Fail("diagnostic-used")
+        budget_left(state, op, op_limit)
+        wait_spacing(state, clock, None)
+        state, rid = reserve(sd, state, g, op, op_limit, clock, diagnostic=True)
+        page = fetch_page(g, sid, conn_factory)
+        try:
+            obs = parse_page(page, g)
+        except Fail as f:
+            if f.code in RETAINABLE:
+                retain(sd, state, g, rid, page, args.retain_dir)
+                print("\n".join(structure_report(page)))
+            raise
+        r = commit(state_dir, g, obs, conn, sd)
+        r["budget_used"] = load_state(sd)["operations"][op]["used"]
+        report(r)
+        return 0
+    finally:
+        sd.close()
+
+
+def run_reconcile(args, state_dir, conn):
+    """Offline: re-parse a retained response after verifying its binding, then
+    checkpoint it (or mark the glyph skipped when its page provably has no keyword)."""
+    g = args.glyph
+    if not args.operation or not OP_NAME.match(args.operation) or not args.retain_dir:
+        raise Fail("operation-required")
+    sd = StateDir(state_dir, create=False)
+    try:
+        sd.lock()
+        state = load_state(sd)
+        att = state["attempts"].get(g)
+        if (att is None or att.get("operation") != args.operation or "reservation" not in att
+                or "sha256" not in att):
+            raise Fail("retain-binding")
+        name = f"{att['reservation']}.html"
+        rd = StateDir(state_dir_path(args.retain_dir), create=False)
+        try:
+            body = rd.read(name)
+            if body is None or hashlib.sha256(body).hexdigest() != att["sha256"]:
+                raise Fail("retain-binding")
+            try:
+                page = body.decode("utf-8")
+            except UnicodeDecodeError:
+                raise Fail("retain-binding") from None
+            if args.skip_absent:
+                root = build_tree(page)
+                check_auth(root)
+                require_identity(root, g)
+                if section_labels(root, "Keyword"):
+                    raise Fail("keyword-present")
+                new = copy.deepcopy(state)
+                new["attempts"].pop(g)
+                new["skipped"][g] = {"at": fmt_time(datetime.datetime.now(datetime.timezone.utc).timestamp()),
+                                     "reason": "keyword-absent"}
+                sd.replace(STATE_NAME, encode_state(new))
+                r = {"skipped": 1, "skipped_total": len(new["skipped"])}
+            else:
+                obs = parse_page(page, g)
+                r = commit(state_dir, g, obs, conn, sd)
+            os.unlink(name, dir_fd=rd.dfd)
+            os.fsync(rd.dfd)
+        finally:
+            rd.close()
+        s2 = load_state(sd)
+        r.update(checked_total=len(s2["checked"]), unresolved_total=len(s2["attempts"]))
+        report(r)
+        return 0
+    finally:
+        sd.close()
 
 
 # ---------- CLI ----------
@@ -1034,8 +1289,24 @@ def run(argv, conn_factory=None, clock=None):
     bt.add_argument("--live", action="store_true", help="make the requests (otherwise offline preview)")
     bt.add_argument("--limit", type=int, default=BATCH_DEFAULT, help=f"pages this run (1-{BATCH_MAX})")
     bt.add_argument("--capture", help="auth source (sid only); required with --live")
-    bt.add_argument("--state-dir", required=True)
-    bt.add_argument("--db", required=True)
+    for p in (bt,):
+        p.add_argument("--state-dir", required=True)
+        p.add_argument("--db", required=True)
+    dg = sub.add_parser("diagnose", help="one diagnostic re-fetch of an original unresolved glyph")
+    dg.add_argument("--live", action="store_true")
+    dg.add_argument("--glyph", required=True)
+    dg.add_argument("--capture", required=True)
+    rc = sub.add_parser("reconcile", help="offline: checkpoint a retained response after verifying its binding")
+    rc.add_argument("--glyph", required=True)
+    rc.add_argument("--skip-absent", action="store_true", help="mark skipped: page proven to have no keyword")
+    for p in (bt, dg, rc):
+        p.add_argument("--operation", help="operation-wide request budget name")
+        p.add_argument("--retain-dir", help="private dir (outside the checkout) for retained responses")
+    for p in (bt, dg):
+        p.add_argument("--operation-limit", type=int, help="hard request cap for the operation")
+    for p in (dg, rc):
+        p.add_argument("--state-dir", required=True)
+        p.add_argument("--db", required=True)
     ex = sub.add_parser("export", help="regenerate the TSV from committed state (offline)")
     ex.add_argument("--state-dir", required=True)
     args = ap.parse_args(argv)
@@ -1047,14 +1318,20 @@ def run(argv, conn_factory=None, clock=None):
     if args.cmd == "export":
         report(export(state_dir_path(args.state_dir)))
         return 0
-    if args.cmd == "batch":
-        if args.live and not args.capture:
+    if args.cmd in ("batch", "diagnose", "reconcile"):
+        if args.cmd == "batch" and args.live and not args.capture:
             raise Fail("capture-required")
+        if args.cmd != "batch" and not single_han(args.glyph):
+            raise Fail("glyph-invalid")
         state_dir = state_dir_path(args.state_dir)
         preflight_state_dir(state_dir)
         conn = open_lexicon(args.db)
         try:
-            return run_batch(args, state_dir, conn, conn_factory, clock or RealClock())
+            if args.cmd == "batch":
+                return run_batch(args, state_dir, conn, conn_factory, clock or RealClock())
+            if args.cmd == "diagnose":
+                return run_diagnose(args, state_dir, conn, conn_factory, clock or RealClock())
+            return run_reconcile(args, state_dir, conn)
         finally:
             conn.close()
     if not single_han(args.glyph):
