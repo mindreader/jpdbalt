@@ -1,0 +1,759 @@
+#!/usr/bin/env python3
+"""Private single-page JPDB kanji keyword comparison (see docs/jpdb-keywords.md).
+
+Compares the keyword JPDB shows for one kanji page, and the keywords of that
+page's immediate "Composed of" components, with the exact first nonempty
+KANJIDIC meaning in a read-only jpdbalt lexicon (schema 8). Results go into a
+private state directory: one atomically replaced JSON record (authoritative)
+and a derived TSV export.
+
+Privacy rules this file enforces: the session cookie is read from a captured
+"Copy as cURL" request file as inert data (never executed), sent only to
+https://jpdb.io in the single request of a --live run, and never printed;
+page labels are never printed; errors are static codes; no page HTML is saved.
+Only stdlib is used.
+"""
+
+import argparse
+import copy
+import datetime
+import fcntl
+import html.parser
+import http.client
+import json
+import os
+import re
+import secrets
+import shlex
+import sqlite3
+import ssl
+import stat
+import sys
+import unicodedata
+import urllib.parse
+from pathlib import Path
+
+HOST = "jpdb.io"
+SCHEMA_VERSION = "8"
+TIMEOUT_S = 20
+MAX_PAGE_BYTES = 2 * 1024 * 1024
+MAX_CAPTURE_BYTES = 64 * 1024
+MAX_NODES = 200_000
+MAX_LABEL_CHARS = 200
+SESSION_COOKIE = "sid"
+STATE_FORMAT = "jpdbalt-keywords"
+STATE_VERSION = 1
+STATE_NAME = "state.json"
+TSV_NAME = "differences.tsv"
+LOCK_NAME = "lock"
+CHECKOUT = Path(__file__).resolve().parent.parent
+
+# Fixed site UI strings whose presence may be reported (never page content).
+UI_LABELS = (
+    "Keyword", "Composed of", "Radical", "Radicals", "Used in kanji", "Used in vocabulary",
+    "Kanji used", "Frequency", "Readings", "Meanings", "Mnemonic", "Type",
+)
+COMPONENT_SECTIONS = ("Composed of",)
+VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+NO_TEXT = {"script", "style", "button", "textarea", "select", "option", "template", "noscript"}
+SAFE_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
+
+
+class Fail(Exception):
+    """Static, content-free error code."""
+
+    def __init__(self, code, detail=None):
+        super().__init__(code)
+        self.code = code
+        self.detail = detail  # only ever a non-sensitive integer (HTTP status)
+
+
+def is_han(c):
+    o = ord(c)
+    return (0x3400 <= o <= 0x4DBF or 0x4E00 <= o <= 0x9FFF or 0xF900 <= o <= 0xFAFF
+            or 0x20000 <= o <= 0x323AF)
+
+
+def single_han(s):
+    return isinstance(s, str) and len(s) == 1 and is_han(s)
+
+
+def valid_glyph(s):
+    """One visible character (components may be radicals or kana-like shapes)."""
+    if not isinstance(s, str) or len(s) != 1:
+        return False
+    return not unicodedata.category(s).startswith(("C", "Z"))
+
+
+def clean_label(raw):
+    """Whitespace-collapsed visible text, or Fail for empty/control/oversized."""
+    label = " ".join(raw.split())
+    if not label or len(label) > MAX_LABEL_CHARS:
+        raise Fail("label-invalid")
+    if any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co", "Cn") for c in label):
+        raise Fail("label-invalid")
+    return label
+
+
+# ---------- captured request (inert data) ----------
+
+VALUE_OPTS_DISCARD = {"-A", "--user-agent", "-e", "--referer"}
+FLAG_OPTS_DISCARD = {
+    "--compressed", "-s", "--silent", "-S", "--show-error", "-i", "--include", "-L", "--location",
+    "-k", "--insecure", "--http1.1", "--http2", "--http2-prior-knowledge", "-g", "--globoff",
+    "--no-buffer", "-v", "--verbose",
+}
+FORBIDDEN_OPTS = {
+    "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii", "-F", "--form",
+    "-T", "--upload-file", "-u", "--user", "-I", "--head", "-G", "--get", "-x", "--proxy", "-K", "--config",
+    "-o", "--output", "-O", "--remote-name", "--json",
+}
+
+
+def read_private_input(path, limit):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise Fail("input-unreadable") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > limit:
+            raise Fail("input-unsafe")
+        data = b""
+        while len(data) <= limit:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > limit:
+            raise Fail("input-unsafe")
+        return data
+    finally:
+        os.close(fd)
+
+
+def parse_capture_text(text):
+    """(glyph, cookie header value) from a bash-flavor "Copy as cURL" capture."""
+    text = text.replace("\\\r\n", " ").replace("\\\n", " ").strip()
+    if "\n" in text or "\r" in text or "$'" in text or '^"' in text:
+        raise Fail("capture-shape")
+    try:
+        tokens = shlex.split(text, comments=False, posix=True)
+    except ValueError:
+        raise Fail("capture-shape") from None
+    if not tokens or tokens[0] != "curl":
+        raise Fail("capture-shape")
+    urls, cookies, method = [], [], None
+    it = iter(tokens[1:])
+    for tok in it:
+        if tok in ("-H", "--header"):
+            value = next(it, None)
+            if value is None:
+                raise Fail("capture-shape")
+            name, sep, rest = value.partition(":")
+            if sep and name.strip().lower() == "cookie":
+                cookies.append(rest.strip())
+        elif tok in ("-b", "--cookie"):
+            value = next(it, None)
+            if value is None or "=" not in value:
+                raise Fail("capture-cookie")
+            cookies.append(value.strip())
+        elif tok in ("-X", "--request"):
+            method = next(it, None)
+        elif tok == "--url":
+            value = next(it, None)
+            if value is None:
+                raise Fail("capture-shape")
+            urls.append(value)
+        elif tok in VALUE_OPTS_DISCARD:
+            if next(it, None) is None:
+                raise Fail("capture-shape")
+        elif tok in FLAG_OPTS_DISCARD:
+            pass
+        elif tok in FORBIDDEN_OPTS:
+            raise Fail("capture-method")
+        elif tok.startswith("-"):
+            raise Fail("capture-shape")
+        else:
+            urls.append(tok)
+    if method is not None and method != "GET":
+        raise Fail("capture-method")
+    if len(urls) != 1:
+        raise Fail("capture-url")
+    glyph = parse_kanji_url(urls[0])
+    if len(cookies) != 1:
+        raise Fail("capture-cookie")
+    return glyph, validate_cookie(cookies[0])
+
+
+def parse_kanji_url(url):
+    try:
+        u = urllib.parse.urlsplit(url)
+    except ValueError:
+        raise Fail("capture-url") from None
+    if (u.scheme != "https" or u.netloc != HOST or u.query or u.fragment
+            or not u.path.startswith("/kanji/")):
+        raise Fail("capture-url")
+    seg = u.path[len("/kanji/"):]
+    try:
+        glyph = urllib.parse.unquote(seg, errors="strict")
+    except UnicodeDecodeError:
+        raise Fail("capture-url") from None
+    if not single_han(glyph) or seg not in (glyph, kanji_path(glyph)[len("/kanji/"):]):
+        raise Fail("capture-url")
+    return glyph
+
+
+def validate_cookie(value):
+    if not value or len(value) > 8192 or any(not (0x20 <= ord(c) < 0x7F) for c in value):
+        raise Fail("capture-cookie")
+    names = []
+    for pair in value.split(";"):
+        name, sep, val = pair.strip().partition("=")
+        if not sep or not name or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name):
+            raise Fail("capture-cookie")
+        if name == SESSION_COOKIE and not val:
+            raise Fail("capture-cookie")
+        names.append(name)
+    if len(names) != len(set(names)) or names.count(SESSION_COOKIE) != 1:
+        raise Fail("capture-cookie")
+    return value
+
+
+def load_capture(path):
+    try:
+        text = read_private_input(path, MAX_CAPTURE_BYTES).decode("utf-8")
+    except UnicodeDecodeError:
+        raise Fail("capture-shape") from None
+    return parse_capture_text(text)
+
+
+def kanji_path(glyph):
+    return "/kanji/" + urllib.parse.quote(glyph, safe="")
+
+
+# ---------- the single request ----------
+
+def fetch_page(glyph, cookie, conn_factory=None):
+    """One GET to https://jpdb.io/kanji/<glyph>; no redirects, retries or proxies."""
+    if conn_factory is None:
+        def conn_factory():
+            return http.client.HTTPSConnection(HOST, 443, timeout=TIMEOUT_S, context=ssl.create_default_context())
+    conn = conn_factory()
+    try:
+        conn.request("GET", kanji_path(glyph), headers={
+            "Cookie": cookie,
+            "User-Agent": "jpdbalt-keywords/1",
+            "Accept": "text/html",
+            "Accept-Encoding": "identity",
+            "Connection": "close",
+        })
+        resp = conn.getresponse()
+        if resp.status != 200:
+            raise Fail("http-status", resp.status)
+        ctype = (resp.getheader("Content-Type") or "").lower().replace(" ", "")
+        if not ctype.startswith("text/html") or ("charset=" in ctype and "charset=utf-8" not in ctype):
+            raise Fail("http-content-type")
+        if (resp.getheader("Content-Encoding") or "identity").lower() != "identity":
+            raise Fail("http-content-type")
+        body = resp.read(MAX_PAGE_BYTES + 1)
+        if len(body) > MAX_PAGE_BYTES:
+            raise Fail("http-too-large")
+    except Fail:
+        raise
+    except (OSError, http.client.HTTPException, ValueError):
+        raise Fail("network") from None
+    finally:
+        conn.close()
+    try:
+        return body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Fail("page-encoding") from None
+
+
+# ---------- page parsing (in memory only) ----------
+
+class Node:
+    __slots__ = ("tag", "classes", "id", "href", "children", "parent")
+
+    def __init__(self, tag, classes=(), id_=None, href=None, parent=None):
+        self.tag, self.classes, self.id, self.href = tag, tuple(classes), id_, href
+        self.children, self.parent = [], parent
+
+    def elements(self):
+        return [c for c in self.children if isinstance(c, Node)]
+
+    def walk(self):
+        stack = [self]
+        while stack:
+            n = stack.pop()
+            yield n
+            stack.extend(reversed(n.elements()))
+
+    def text(self):
+        parts, stack = [], [self]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, str):
+                parts.append(n)
+            elif n.tag not in NO_TEXT:
+                stack.extend(reversed(n.children))
+        return " ".join("".join(parts).split())
+
+
+class TreeBuilder(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = Node("#root")
+        self.stack = [self.root]
+        self.count = 0
+
+    def handle_starttag(self, tag, attrs):
+        self.count += 1
+        if self.count > MAX_NODES:
+            raise Fail("page-too-complex")
+        a = {}
+        for k, v in attrs:
+            if k in ("class", "id", "href", "action") and k not in a:
+                a[k] = v or ""
+        node = Node(tag, a.get("class", "").split(), a.get("id"), a.get("href", a.get("action")), self.stack[-1])
+        self.stack[-1].children.append(node)
+        if tag not in VOID:
+            self.stack.append(node)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in VOID and self.stack[-1].tag == tag:
+            self.stack.pop()
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, 0, -1):
+            if self.stack[i].tag == tag:
+                del self.stack[i:]
+                return
+
+    def handle_data(self, data):
+        self.stack[-1].children.append(data)
+
+
+def build_tree(page):
+    b = TreeBuilder()
+    b.feed(page)
+    b.close()
+    return b.root
+
+
+def auth_flags(root):
+    hrefs = {n.href for n in root.walk() if n.href is not None}
+    return {"login": "/login" in hrefs, "settings": "/settings" in hrefs, "logout": "/logout" in hrefs}
+
+
+def next_element(node):
+    sibs = node.parent.elements()
+    i = sibs.index(node)
+    return sibs[i + 1] if i + 1 < len(sibs) else None
+
+
+def section_labels(root, label):
+    return [n for n in root.walk() if "subsection-label" in n.classes and n.text() == label]
+
+
+def parse_page(page, glyph):
+    """[(glyph, label, role)] for the page keyword and immediate components."""
+    root = build_tree(page)
+    a = auth_flags(root)
+    if a["login"] or not (a["settings"] or a["logout"]):
+        raise Fail("auth-unproven")
+    heads = section_labels(root, "Keyword")
+    if len(heads) != 1:
+        raise Fail("page-shape")
+    body = next_element(heads[0])
+    if body is None:
+        raise Fail("page-shape")
+    obs = [(glyph, clean_label(body.text()), "head")]
+    for title in COMPONENT_SECTIONS:
+        labels = section_labels(root, title)
+        if len(labels) > 1:
+            raise Fail("page-shape")
+        if not labels:
+            continue
+        container = labels[0].parent
+        items = [n for n in container.walk()
+                 if any("spelling" in c.classes for c in n.elements())
+                 and any("description" in c.classes for c in n.elements())]
+        if not items:
+            raise Fail("page-shape")
+        for item in items:
+            sp = [c for c in item.elements() if "spelling" in c.classes]
+            de = [c for c in item.elements() if "description" in c.classes]
+            if len(sp) != 1 or len(de) != 1:
+                raise Fail("page-shape")
+            g = sp[0].text()
+            if not valid_glyph(g):
+                raise Fail("component-glyph")
+            obs.append((g, clean_label(de[0].text()), "component"))
+    seen = {}
+    for g, label, _ in obs:
+        if seen.setdefault(g, label) != label:
+            raise Fail("label-conflict")
+    return obs
+
+
+def skeleton(node, depth=0, limit=60, out=None):
+    """Tag/class outline of a subtree; text nodes appear only as '#text'."""
+    out = [] if out is None else out
+    for c in node.children:
+        if len(out) >= limit:
+            break
+        if isinstance(c, str):
+            if c.strip():
+                out.append("  " * depth + "#text")
+        else:
+            cls = ".".join(x if SAFE_NAME.match(x) else "?" for x in c.classes)
+            out.append("  " * depth + c.tag + ("." + cls if cls else ""))
+            skeleton(c, depth + 1, limit, out)
+    return out
+
+
+def structure_report(page):
+    """Sanitized structure (no text, labels, hrefs beyond fixed routes) for parser work."""
+    try:
+        root = build_tree(page)
+    except Fail as f:
+        return ["structure: " + f.code]
+    counts = {}
+    for n in root.walk():
+        cls = [x if SAFE_NAME.match(x) else "?" for x in n.classes] or [""]
+        for c in cls:
+            key = n.tag + ("." + c if c else "")
+            counts[key] = counts.get(key, 0) + 1
+    lines = ["auth: " + " ".join(f"{k}={int(v)}" for k, v in auth_flags(root).items())]
+    lines.append("ui-labels: " + " ".join(
+        f"{lab!r}={len(section_labels(root, lab))}" for lab in UI_LABELS if section_labels(root, lab)))
+    lines.append("tag.class counts: " + " ".join(
+        f"{k}={v}" for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:60]))
+    for lab in ("Keyword",) + COMPONENT_SECTIONS:
+        for n in section_labels(root, lab)[:1]:
+            lines.append(f"section {lab!r} parent outline:")
+            lines.extend("  " + s for s in skeleton(n.parent))
+    return lines
+
+
+# ---------- lexicon (read-only) ----------
+
+def open_lexicon(path):
+    p = Path(path).expanduser().resolve()
+    if not p.is_file():
+        raise Fail("db-missing")
+    try:
+        conn = sqlite3.connect(p.as_uri() + "?mode=ro", uri=True)
+        row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    except sqlite3.Error:
+        raise Fail("db-unreadable") from None
+    if not row or row[0] != SCHEMA_VERSION:
+        conn.close()
+        raise Fail("db-schema")
+    return conn
+
+
+def kanjidic_keyword(conn, glyph):
+    """First nonempty KANJIDIC meaning of exactly `glyph` (no variant fallback)."""
+    try:
+        row = conn.execute("SELECT meanings FROM kanji WHERE ch = ?", (glyph,)).fetchone()
+        meanings = json.loads(row[0]) if row else []
+    except (sqlite3.Error, ValueError, TypeError):
+        raise Fail("db-unreadable") from None
+    return next((m for m in meanings if isinstance(m, str) and m), None)
+
+
+# ---------- private state ----------
+
+def state_dir_path(raw):
+    if not raw:
+        raise Fail("state-dir-required")
+    p = os.path.abspath(os.path.expanduser(raw))
+    if os.path.realpath(p) != p:
+        raise Fail("state-dir-unsafe")
+    if p == str(CHECKOUT) or p.startswith(str(CHECKOUT) + os.sep):
+        raise Fail("state-dir-unsafe")
+    return p
+
+
+def check_dir(p, create):
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        if not create:
+            raise Fail("state-missing") from None
+        parent = os.path.dirname(p)
+        if not os.path.isdir(parent) or os.path.islink(parent):
+            raise Fail("state-dir-unsafe") from None
+        os.mkdir(p, 0o700)
+        os.chmod(p, 0o700, follow_symlinks=False)
+        st = os.lstat(p)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+        raise Fail("state-dir-unsafe")
+
+
+def preflight_state_dir(p):
+    """Validate without creating anything (used before the network request)."""
+    if os.path.lexists(p):
+        check_dir(p, create=False)
+    elif not os.path.isdir(os.path.dirname(p)):
+        raise Fail("state-dir-unsafe")
+
+
+class StateDir:
+    def __init__(self, p, create):
+        check_dir(p, create)
+        self.dfd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        st = os.fstat(self.dfd)
+        if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+            os.close(self.dfd)
+            raise Fail("state-dir-unsafe")
+        self.lockfd = None
+
+    def close(self):
+        if self.lockfd is not None:
+            os.close(self.lockfd)
+        os.close(self.dfd)
+
+    def _check_file(self, fd):
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                or stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1):
+            raise Fail("state-file-unsafe")
+
+    def lock(self):
+        try:
+            fd = os.open(LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=self.dfd)
+        except OSError:
+            raise Fail("state-file-unsafe") from None
+        try:
+            self._check_file(fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise Fail("state-locked") from None
+        except BaseException:
+            os.close(fd)
+            raise
+        self.lockfd = fd
+
+    def read(self, name):
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self.dfd)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise Fail("state-file-unsafe") from None
+        try:
+            self._check_file(fd)
+            chunks = []
+            while True:
+                b = os.read(fd, 65536)
+                if not b:
+                    break
+                chunks.append(b)
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+
+    def replace(self, name, data):
+        """Same-directory atomic replacement with fsync of file and directory."""
+        tmp = f".{name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self.dfd)
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view):]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=self.dfd)
+            except OSError:
+                pass
+            raise
+        os.fsync(self.dfd)
+
+
+def empty_state():
+    return {"format": STATE_FORMAT, "version": STATE_VERSION, "checked": {}, "differences": {}}
+
+
+def validate_state(s):
+    ok = (isinstance(s, dict) and set(s) == {"format", "version", "checked", "differences"}
+          and s["format"] == STATE_FORMAT and s["version"] == STATE_VERSION
+          and isinstance(s["checked"], dict) and isinstance(s["differences"], dict))
+    if ok:
+        for g, v in s["checked"].items():
+            ok = ok and single_han(g) and isinstance(v, dict) and set(v) == {"at"} and isinstance(v["at"], str)
+        for g, v in s["differences"].items():
+            ok = (ok and valid_glyph(g) and isinstance(v, dict) and set(v) == {"jpdb", "kanjidic"}
+                  and isinstance(v["jpdb"], str) and (v["kanjidic"] is None or isinstance(v["kanjidic"], str)))
+            if ok:
+                try:
+                    ok = clean_label(v["jpdb"]) == v["jpdb"] and (
+                        v["kanjidic"] is None or clean_label(v["kanjidic"]) == v["kanjidic"])
+                except Fail:
+                    ok = False
+    if not ok:
+        raise Fail("state-invalid")
+    return s
+
+
+def load_state(sd):
+    raw = sd.read(STATE_NAME)
+    if raw is None:
+        return empty_state()
+    try:
+        return validate_state(json.loads(raw.decode("utf-8")))
+    except (ValueError, UnicodeDecodeError):
+        raise Fail("state-invalid") from None
+
+
+def encode_state(s):
+    return (json.dumps(validate_state(s), ensure_ascii=False, sort_keys=True, indent=1) + "\n").encode("utf-8")
+
+
+def render_tsv(s):
+    lines = ["glyph\tjpdb\tkanjidic"]
+    for g in sorted(s["differences"], key=ord):
+        d = s["differences"][g]
+        lines.append(f"{g}\t{d['jpdb']}\t{d['kanjidic'] or ''}")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def apply_observations(state, glyph, obs, keyword_of, now):
+    """New state: requested glyph checked; each observed glyph's difference set or cleared."""
+    new = copy.deepcopy(state)
+    new["checked"].setdefault(glyph, {"at": now})
+    stats = {"observed": len(obs), "differences": 0}
+    for g, label, _role in obs:
+        k = keyword_of(g)
+        if label != k:
+            new["differences"][g] = {"jpdb": label, "kanjidic": k}
+            stats["differences"] += 1
+        else:
+            new["differences"].pop(g, None)
+    return new, stats
+
+
+def commit(state_dir, glyph, obs, conn):
+    """Validate, then under the lock reload, apply and atomically replace state; export TSV."""
+    kd = {g: kanjidic_keyword(conn, g) for g, _, _ in obs}
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sd = StateDir(state_dir, create=True)
+    try:
+        sd.lock()
+        old = load_state(sd)
+        new, stats = apply_observations(old, glyph, obs, kd.__getitem__, now)
+        changed = new != old
+        if changed:
+            sd.replace(STATE_NAME, encode_state(new))
+        tsv = render_tsv(new)
+        if changed or sd.read(TSV_NAME) != tsv:
+            sd.replace(TSV_NAME, tsv)
+        stats.update(changed=changed, checked_total=len(new["checked"]), differences_total=len(new["differences"]))
+        return stats
+    finally:
+        sd.close()
+
+
+def export(state_dir):
+    sd = StateDir(state_dir, create=False)
+    try:
+        sd.lock()
+        s = load_state(sd)
+        sd.replace(TSV_NAME, render_tsv(s))
+        return {"checked_total": len(s["checked"]), "differences_total": len(s["differences"])}
+    finally:
+        sd.close()
+
+
+# ---------- CLI ----------
+
+def report(stats):
+    print(" ".join(f"{k}={int(v) if isinstance(v, bool) else v}" for k, v in stats.items()))
+
+
+def run(argv, conn_factory=None):
+    ap = argparse.ArgumentParser(prog="jpdb_keywords.py", description="Private JPDB kanji keyword comparison.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    cc = sub.add_parser("check-capture", help="validate the captured request offline")
+    cc.add_argument("--capture", required=True)
+    lv = sub.add_parser("live", help="one GET for one kanji page")
+    lv.add_argument("--live", action="store_true", help="required confirmation for the single request")
+    lv.add_argument("--glyph", required=True)
+    lv.add_argument("--capture", required=True)
+    rp = sub.add_parser("replay", help="same comparison from a local synthetic page file")
+    rp.add_argument("--glyph", required=True)
+    rp.add_argument("--page", required=True)
+    rp.add_argument("--structure", action="store_true", help="print sanitized structure only")
+    for p in (lv, rp):
+        p.add_argument("--state-dir", required=True)
+        p.add_argument("--db", required=True)
+    ex = sub.add_parser("export", help="regenerate the TSV from committed state (offline)")
+    ex.add_argument("--state-dir", required=True)
+    args = ap.parse_args(argv)
+
+    if args.cmd == "check-capture":
+        glyph, _cookie = load_capture(args.capture)
+        print(f"capture ok: glyph U+{ord(glyph):04X} {glyph}")
+        return 0
+    if args.cmd == "export":
+        report(export(state_dir_path(args.state_dir)))
+        return 0
+    if not single_han(args.glyph):
+        raise Fail("glyph-invalid")
+    state_dir = state_dir_path(args.state_dir)
+    preflight_state_dir(state_dir)
+    conn = open_lexicon(args.db)
+    try:
+        if args.cmd == "replay":
+            try:
+                page = read_private_input(args.page, MAX_PAGE_BYTES).decode("utf-8")
+            except UnicodeDecodeError:
+                raise Fail("page-encoding") from None
+            if args.structure:
+                print("\n".join(structure_report(page)))
+                return 0
+        else:
+            if not args.live:
+                raise Fail("live-flag-required")
+            glyph, cookie = load_capture(args.capture)
+            if glyph != args.glyph:
+                raise Fail("glyph-mismatch")
+            page = fetch_page(glyph, cookie, conn_factory)
+            del cookie
+        try:
+            obs = parse_page(page, args.glyph)
+        except Fail:
+            if args.cmd == "live":
+                print("\n".join(structure_report(page)))
+            raise
+        del page
+        report(commit(state_dir, args.glyph, obs, conn))
+        return 0
+    finally:
+        conn.close()
+
+
+def main():
+    try:
+        return run(sys.argv[1:])
+    except Fail as f:
+        print(f"error: {f.code}" + (f" {f.detail}" if isinstance(f.detail, int) else ""), file=sys.stderr)
+        return 1
+    except Exception:  # never echo details: they may contain request or page data
+        print("error: internal", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
