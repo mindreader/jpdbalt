@@ -733,6 +733,21 @@ class MarkedKeywordTests(Base):
             jk.parse_page(p, GLYPH)
 
 
+class PrivateUseComponentTests(Base):
+    """Regression for the second a40 stop: a "Composed of" item whose spelling is one
+    private-use character (JPDB's own component glyph) is skipped, not recorded."""
+
+    def test_private_use_component_skipped(self):
+        p = page(components=(("彳", "synthetic-step"), ("\ue123", "synthetic-pua"), ("寺", "synthetic-temple")))
+        self.assertEqual([g for g, _, _ in jk.parse_page(p, GLYPH)], [GLYPH, "彳", "寺"])
+
+    def test_other_invalid_components_still_rejected(self):
+        for g in ("\ue123\ue124", "\u200b", " ", "\x07"):
+            with self.subTest(g=repr(g)):
+                with self.assertRaises(jk.Fail):
+                    jk.parse_page(page(components=((g, "x"),)), GLYPH)
+
+
 class OperationTests(BatchBase):
     """a40: operation-wide budget, durable reservations, diagnostic re-fetch, retained
     responses bound to reservation + glyph + sha256, offline reconcile."""

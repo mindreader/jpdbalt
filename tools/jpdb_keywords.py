@@ -509,6 +509,10 @@ def parse_page(page, glyph):
             if len(sp) != 1 or len(de) != 1:
                 raise Fail("page-shape")
             g = sp[0].text()
+            if len(g) == 1 and unicodedata.category(g) == "Co":
+                # JPDB draws some components with a private-use code point (its own
+                # font, no Unicode/KANJIDIC identity): nothing comparable to record.
+                continue
             if not valid_glyph(g):
                 raise Fail("component-glyph")
             obs.append((g, clean_label(de[0].text()), "component"))
