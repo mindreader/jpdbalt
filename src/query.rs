@@ -333,7 +333,7 @@ fn add_prefix(out: &mut Value, p: &Option<Prefix>) {
 }
 
 fn vocab_json(w: &GroupWord) -> Value {
-    json!({"id": id(w.seq, &w.spelling, &w.reading), "word_rank": w.word_rank, "gloss": w.gloss})
+    json!({"id": id(w.seq, &w.spelling, &w.reading), "word_rank": w.word_rank, "gloss": w.gloss, "ruby": w.ruby})
 }
 
 fn entry_view_json(conn: &Connection, v: &EntryView) -> Result<Value, Error> {
@@ -371,7 +371,22 @@ fn entry_view_json(conn: &Connection, v: &EntryView) -> Result<Value, Error> {
     Ok(out)
 }
 
-fn kanji_json(c: &KanjiCard) -> Value {
+fn host_json(h: &Host) -> Value {
+    json!({"character": h.ch, "direct": h.direct, "meaning": h.meaning, "newspaper_rank": h.freq})
+}
+
+/// Reverse-component hosts that can open a card: single Han glyphs only (KanjiVG
+/// hosts always have a drawing, so each is card evidence). Order as `used_in`.
+fn navigable_hosts(conn: &Connection, ch: char) -> Result<Vec<Host>, Error> {
+    let mut hosts = crate::kanji::used_in(conn, ch)?;
+    hosts.retain(|h| {
+        let mut it = h.ch.chars();
+        matches!((it.next(), it.next()), (Some(c), None) if crate::kanji::is_han(c))
+    });
+    Ok(hosts)
+}
+
+fn kanji_json(conn: &Connection, c: &KanjiCard) -> Result<Value, Error> {
     let kd = c.kanjidic.as_ref();
     let split = |s: Option<&String>| s.map_or(Vec::new(), |s| s.split_whitespace().map(str::to_string).collect::<Vec<_>>());
     let major: Vec<Value> = c
@@ -384,7 +399,7 @@ fn kanji_json(c: &KanjiCard) -> Value {
         })
         .collect();
     let rare: Vec<&str> = c.reading_mix.iter().filter(|r| !r.is_major()).map(|r| r.kana.as_str()).collect();
-    json!({
+    Ok(json!({
         "kind": "kanji",
         "character": c.ch.to_string(),
         "codepoint": format!("U+{:04X}", c.ch as u32),
@@ -404,16 +419,15 @@ fn kanji_json(c: &KanjiCard) -> Value {
         "kanji_reading": c.kanji_reading,
         "vocabulary": c.shown_vocabulary().iter().map(vocab_json).collect::<Vec<_>>(),
         "vocabulary_total": c.vocabulary.len(),
-    })
+        "used_in_kanji": navigable_hosts(conn, c.ch)?.iter().map(host_json).collect::<Vec<_>>(),
+    }))
 }
 
 fn used_in_json(ch: char, hosts: &[Host]) -> Value {
     json!({
         "kind": "used_in_kanji",
         "character": ch.to_string(),
-        "hosts": hosts.iter().map(|h| json!({
-            "character": h.ch, "direct": h.direct, "meaning": h.meaning, "newspaper_rank": h.freq,
-        })).collect::<Vec<_>>(),
+        "hosts": hosts.iter().map(host_json).collect::<Vec<_>>(),
     })
 }
 
@@ -421,7 +435,7 @@ pub fn outcome_json(conn: &Connection, o: &Outcome) -> Result<Value, Error> {
     Ok(match o {
         Outcome::Shortlist(m) => shortlist_json(m),
         Outcome::Entry(v) => entry_view_json(conn, v)?,
-        Outcome::Kanji(c) => kanji_json(c),
+        Outcome::Kanji(c) => kanji_json(conn, c)?,
         Outcome::UsedInKanji { ch, hosts } => used_in_json(*ch, hosts),
     })
 }

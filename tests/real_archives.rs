@@ -197,6 +197,29 @@ fn real_archives_import_and_exact_lookup() {
     assert_eq!(picked["id"], ts["groups"][1]["id"]);
     assert_eq!(picked["id"]["spelling"], "付く");
     assert!(picked["vocabulary"].as_array().unwrap().iter().any(|v| v["id"]["spelling"] == "気が付く"));
+    // Vocabulary rows carry the exact form's validated ruby, as the headword does.
+    let ki = picked["vocabulary"].as_array().unwrap().iter().find(|v| v["id"]["spelling"] == "気が付く").unwrap();
+    assert_eq!(ki["ruby"], "気[き] が 付[つ] く");
+    let onna = lj("女", "kanji", None, None, None).unwrap();
+    let row = onna["vocabulary"].as_array().unwrap().iter().find(|v| v["id"]["spelling"] == "女の子").unwrap();
+    assert_eq!((row["id"]["reading"].as_str(), row["ruby"].as_str()), (Some("おんなのこ"), Some("女[おんな] の 子[こ]")));
+    let head = query::entry_json(&conn, row["id"]["seq"].as_i64().unwrap(), "女の子", "おんなのこ", false).unwrap();
+    assert_eq!(head["ruby"], row["ruby"]);
+    let all = jpdbalt::kanji::card(&conn, '女', None).unwrap().unwrap().vocabulary;
+    assert!(all.iter().any(|w| w.ruby.is_none()), "rows without stored ruby stay null");
+    assert!(all.iter().filter(|w| w.ruby.is_some()).count() > all.len() / 2);
+    // Card used_in_kanji: the standalone reverse list, minus non-Han hosts.
+    let reverse = |c: &str| lj(c, "used-in-kanji", None, None, None).unwrap()["hosts"].clone();
+    let card_hosts = |c: &str| lj(c, "kanji", None, None, None).unwrap()["used_in_kanji"].clone();
+    assert_eq!(card_hosts("小"), reverse("小"));
+    assert_eq!(card_hosts("小").as_array().unwrap().len(), 126);
+    let nishi = reverse("西");
+    assert!(nishi.as_array().unwrap().iter().any(|h| h["character"] == "⻃"), "radical host in standalone list");
+    let mut want = nishi.as_array().unwrap().clone();
+    want.retain(|h| h["character"] != "⻃");
+    assert_eq!(card_hosts("西"), json!(want));
+    assert_eq!(onna["used_in_kanji"][0], json!({"character": "要", "direct": true, "meaning": "need", "newspaper_rank": 106}));
+    assert_eq!(card_hosts("鬱"), json!([]), "valid empty list");
     assert!(matches!(lj("tsuku", "auto", None, Some(99), None), Err(QErr::BadRequest(_))));
     // Deinflection: entry with ordered labels; きた mixes exact and inflected groups.
     let te = lj("切っている", "auto", None, None, None).unwrap();

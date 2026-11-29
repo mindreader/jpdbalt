@@ -638,6 +638,11 @@ pub(crate) fn alignment_units(spelling: &str, reading: &str, ruby: Option<&str>)
 
 /// True if some occurrence of `part` in the compound starts and ends on alignment-unit
 /// boundaries and the covered units read exactly `part_reading`.
+/// `ruby` if it reproduces `spelling` and `reading` exactly, else None.
+pub(crate) fn valid_ruby(spelling: &str, reading: &str, ruby: Option<String>) -> Option<String> {
+    ruby.filter(|r| alignment_units(spelling, reading, Some(r)).is_some())
+}
+
 pub fn contains_aligned(spelling: &str, reading: &str, ruby: Option<&str>, part: &str, part_reading: &str) -> bool {
     let Some(units) = alignment_units(spelling, reading, ruby) else { return false };
     let part: Vec<char> = part.chars().collect();
@@ -665,12 +670,14 @@ pub fn vocabulary(conn: &Connection, spelling: &str, reading: &str) -> Result<Ve
     while let Some(r) = rows.next()? {
         let (sp, rd, ruby): (String, String, Option<String>) = (r.get(2)?, r.get(3)?, r.get(5)?);
         if contains_aligned(&sp, &rd, ruby.as_deref(), spelling, reading) {
+            let ruby = valid_ruby(&sp, &rd, ruby);
             eligible.push(shares::Candidate {
                 form_id: r.get(0)?,
                 seq: r.get(1)?,
                 spelling: sp,
                 reading: rd,
                 spelling_rank: r.get(4)?,
+                ruby,
             });
         }
     }
@@ -693,6 +700,15 @@ pub fn format_vocab(v: &Vocab) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn vocabulary_ruby_must_reproduce_the_form() {
+        let r = |s: &str| Some(s.to_string());
+        assert_eq!(valid_ruby("女の子", "おんなのこ", r("女[おんな] の 子[こ]")), r("女[おんな] の 子[こ]"));
+        assert_eq!(valid_ruby("女の子", "おんなのこ", r("女[め] の 子[こ]")), None);
+        assert_eq!(valid_ruby("今日", "きょう", r("今日[きょう]")), r("今日[きょう]"), "grouped span kept whole");
+        assert_eq!(valid_ruby("女の子", "おんなのこ", None), None);
+    }
 
     #[test]
     fn digit_groups() {

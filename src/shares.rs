@@ -181,6 +181,8 @@ pub struct Candidate {
     pub spelling: String,
     pub reading: String,
     pub spelling_rank: Option<i64>,
+    /// Stored ruby of this exact form, only if it reproduces spelling and reading.
+    pub ruby: Option<String>,
 }
 
 /// One vocabulary row: a (sequence, reading) group shown through an eligible form.
@@ -191,6 +193,8 @@ pub struct GroupWord {
     pub reading: String,
     pub word_rank: Option<i64>,
     pub gloss: Option<String>,
+    /// Validated ruby of the displayed form (see [`Candidate::ruby`]).
+    pub ruby: Option<String>,
 }
 
 /// Collapses eligible forms to one row per (sequence, reading), shown through the
@@ -225,7 +229,7 @@ pub fn collapse(conn: &Connection, cands: Vec<Candidate>) -> Result<Vec<GroupWor
             Some(json) => serde_json::from_str::<Vec<String>>(&json)?.into_iter().next(),
             None => None,
         };
-        out.push(GroupWord { seq: c.seq, spelling: c.spelling, reading: c.reading, word_rank, gloss });
+        out.push(GroupWord { seq: c.seq, spelling: c.spelling, reading: c.reading, word_rank, gloss, ruby: c.ruby });
     }
     out.sort_by(|a, b| {
         (a.word_rank.is_none(), a.word_rank, &a.spelling, &a.reading, a.seq)
@@ -445,7 +449,7 @@ mod tests {
         )
         .unwrap();
         let cand = |id: i64, seq: i64, sp: &str, rd: &str, r: Option<i64>| Candidate {
-            form_id: id, seq, spelling: sp.into(), reading: rd.into(), spelling_rank: r,
+            form_id: id, seq, spelling: sp.into(), reading: rd.into(), spelling_rank: r, ruby: None,
         };
         // Only 呉れる is eligible in its group (as on a 呉 card), so it is shown, with the
         // group's rank that includes くれる 40. Two 侍-group forms collapse to the better.

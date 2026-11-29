@@ -700,12 +700,14 @@ pub fn card(conn: &Connection, ch: char, kanji_reading: Option<&str>) -> Result<
                 continue;
             }
         }
+        let ruby = crate::valid_ruby(&spelling, &reading, ruby);
         cands.push(crate::shares::Candidate {
             form_id: r.get(0)?,
             seq: r.get(1)?,
             spelling,
             reading,
             spelling_rank: r.get(4)?,
+            ruby,
         });
     }
     let vocabulary = crate::shares::collapse(conn, cands)?;
