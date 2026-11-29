@@ -328,6 +328,33 @@ class StateTests(Base):
         self.assertIn(f'pub const SCHEMA_VERSION: &str = "{jk.SCHEMA_VERSION}";', lib)
 
 
+class TlsTests(Base):
+    def test_no_ca_fails_before_network(self):
+        real_default, real_paths = jk.ssl.create_default_context, jk.ssl.get_default_verify_paths
+
+        class Empty:
+            def get_ca_certs(self):
+                return []
+
+            def load_verify_locations(self, cafile=None):
+                raise jk.ssl.SSLError("no")
+        jk.ssl.create_default_context = lambda: Empty()
+        jk.ssl.get_default_verify_paths = lambda: real_paths()._replace(capath=str(self.root))
+        try:
+            with self.assertRaises(jk.Fail) as cm:
+                jk.tls_context(bundles=(str(self.db),))
+            self.assertEqual(cm.exception.code, "tls-no-ca")
+            # fetch_page with the real transport stops there too (NoNetwork would raise otherwise).
+            with self.assertRaises(jk.Fail) as cm:
+                jk.fetch_page("彼", "sid=x")
+            self.assertEqual(cm.exception.code, "tls-no-ca")
+        finally:
+            jk.ssl.create_default_context, jk.ssl.get_default_verify_paths = real_default, real_paths
+
+    def test_real_system_context_has_trust_anchors(self):
+        self.assertTrue(jk.tls_context().get_ca_certs())
+
+
 class LiveTests(Base):
     def live(self, resp, glyph=GLYPH, flag=True):
         conn = FakeConn(resp)

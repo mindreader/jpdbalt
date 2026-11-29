@@ -5,6 +5,7 @@
 ## What it does and does not do
 
 - `live --live` makes **one** HTTPS GET to `https://jpdb.io/kanji/<glyph>`. The connection uses verified TLS to that fixed host, a 20 s timeout and a 2 MiB response cap, and ignores proxy environment variables. It never redirects or retries.
+- **Trust anchors are checked before connecting.** If OpenSSL's defaults hold no CA certificates, the tool loads a fixed system bundle such as `/etc/ssl/certs/ca-certificates.crt`. If none is usable, it fails with `tls-no-ca` before any connection.
 - **Already-checked glyphs skip everything.** Before reading the capture or opening any connection, `live` reads and validates an existing state directory. If `--glyph` is already checked, it prints `already_checked=1 …` and exits 0, without reading the capture and without any request or write. If the directory has a lock file, that lock is held from this check through the commit, so a second run against the same directory fails with `state-locked` instead of requesting. A missing state directory is not created until a successful commit. Invalid state stops the run before any request.
 - The session cookie comes from a request you captured with your browser's "Copy as cURL (bash)" on that **same kanji page**. The file is parsed as inert data and never executed.
   - The capture must be a GET to `https://jpdb.io/kanji/<one kanji>`, with no query or fragment, and contain exactly one Cookie with one `sid`.

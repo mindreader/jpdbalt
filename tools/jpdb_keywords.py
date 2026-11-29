@@ -264,11 +264,42 @@ def kanji_path(glyph):
 
 # ---------- the single request ----------
 
+# System CA bundles tried when OpenSSL's defaults hold no certificates (e.g. NixOS,
+# where /etc/ssl/certs has bundles but no hashed links).
+CA_BUNDLES = ("/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/ca-bundle.crt", "/etc/pki/tls/certs/ca-bundle.crt")
+
+
+def has_hashed_capath(path):
+    try:
+        return any(re.fullmatch(r"[0-9a-f]{8}\.[0-9]+", n) for n in os.listdir(path))
+    except OSError:
+        return False
+
+
+def tls_context(bundles=CA_BUNDLES):
+    """Verifying context with trust anchors proven present before any connection."""
+    ctx = ssl.create_default_context()
+    paths = ssl.get_default_verify_paths()
+    if ctx.get_ca_certs() or (paths.capath and has_hashed_capath(paths.capath)):
+        return ctx
+    for b in bundles:
+        if os.path.isfile(b):
+            try:
+                ctx.load_verify_locations(cafile=b)
+            except (ssl.SSLError, OSError):
+                continue
+            if ctx.get_ca_certs():
+                return ctx
+    raise Fail("tls-no-ca")
+
+
 def fetch_page(glyph, cookie, conn_factory=None):
     """One GET to https://jpdb.io/kanji/<glyph>; no redirects, retries or proxies."""
     if conn_factory is None:
+        ctx = tls_context()  # fails before network when no CA is available
+
         def conn_factory():
-            return http.client.HTTPSConnection(HOST, 443, timeout=TIMEOUT_S, context=ssl.create_default_context())
+            return http.client.HTTPSConnection(HOST, 443, timeout=TIMEOUT_S, context=ctx)
     conn = conn_factory()
     try:
         conn.request("GET", kanji_path(glyph), headers={
