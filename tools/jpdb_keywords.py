@@ -417,8 +417,28 @@ def next_element(node):
     return sibs[i + 1] if i + 1 < len(sibs) else None
 
 
+def label_matches(n, label):
+    """Section label text is `label`. Besides plain text, JPDB may append a marker
+    span holding exactly "*" (seen on a kanji page whose keyword is marked) and an
+    icon-only link; nothing else is accepted."""
+    if n.text() == label:
+        return True
+    own = " ".join("".join(c for c in n.children if isinstance(c, str)).split())
+    if own != label:
+        return False
+    marker = False
+    for c in n.elements():
+        if c.tag == "span" and not c.elements() and c.text() == "*" and not marker:
+            marker = True
+        elif c.tag == "a" and c.text() == "":
+            continue
+        else:
+            return False
+    return marker
+
+
 def section_labels(root, label):
-    return [n for n in root.walk() if "subsection-label" in n.classes and n.text() == label]
+    return [n for n in root.walk() if "subsection-label" in n.classes and label_matches(n, label)]
 
 
 def _same_kanji_url(href, glyph):

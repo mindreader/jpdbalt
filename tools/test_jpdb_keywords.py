@@ -708,6 +708,31 @@ class BatchTests(BatchBase):
         self.assertNotIn("彼", self.requested())
 
 
+class MarkedKeywordTests(Base):
+    """Regression for the a40 diagnosis: the Keyword label carried a "*" marker span
+    and an icon-only edit link (shape mirrors the observed page; text is synthetic)."""
+
+    MARKED = ('<h6 class="subsection-label">Keyword<span>*</span><a href="/edit-x">'
+              '<svg class="icon"><path d="M0"/></svg></a></h6>')
+
+    def test_marked_keyword_parses(self):
+        p = page(keyword="synthetic-wait").replace('<h6 class="subsection-label">Keyword</h6>', self.MARKED)
+        self.assertEqual(jk.parse_page(p, GLYPH)[0], (GLYPH, "synthetic-wait", "head"))
+
+    def test_other_label_decorations_still_rejected(self):
+        for deco in ("<span>**</span>", "<span>*</span><span>*</span>", "<span>x</span>", "<a href='/a'>edit</a>",
+                     "<b>*</b>", "<span><i>*</i></span>"):
+            with self.subTest(deco=deco):
+                p = page().replace('<h6 class="subsection-label">Keyword</h6>',
+                                   f'<h6 class="subsection-label">Keyword{deco}</h6>')
+                with self.assertRaises(jk.Fail) as cm:
+                    jk.parse_page(p, GLYPH)
+                self.assertEqual(cm.exception.code, "page-shape")
+        p = page().replace('<h6 class="subsection-label">Keyword</h6>', '<h6 class="subsection-label">Keywords<span>*</span></h6>')
+        with self.assertRaises(jk.Fail):
+            jk.parse_page(p, GLYPH)
+
+
 class OperationTests(BatchBase):
     """a40: operation-wide budget, durable reservations, diagnostic re-fetch, retained
     responses bound to reservation + glyph + sha256, offline reconcile."""
