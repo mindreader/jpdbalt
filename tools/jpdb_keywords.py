@@ -524,9 +524,18 @@ class StateDir:
                 or stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1):
             raise Fail("state-file-unsafe")
 
-    def lock(self):
+    def lock(self, create=True):
+        """Exclusive non-blocking lock; with create=False a missing lock file is
+        left alone (nothing to serialize against yet) and returns False."""
+        if self.lockfd is not None:
+            return True
+        flags = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if create else 0)
         try:
-            fd = os.open(LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=self.dfd)
+            fd = os.open(LOCK_NAME, flags, 0o600, dir_fd=self.dfd)
+        except FileNotFoundError:
+            if create:
+                raise Fail("state-file-unsafe") from None
+            return False
         except OSError:
             raise Fail("state-file-unsafe") from None
         try:
@@ -539,6 +548,7 @@ class StateDir:
             os.close(fd)
             raise
         self.lockfd = fd
+        return True
 
     def read(self, name):
         try:
@@ -644,11 +654,14 @@ def apply_observations(state, glyph, obs, keyword_of, now):
     return new, stats
 
 
-def commit(state_dir, glyph, obs, conn):
-    """Validate, then under the lock reload, apply and atomically replace state; export TSV."""
+def commit(state_dir, glyph, obs, conn, sd=None):
+    """Validate, then under the lock reload, apply and atomically replace state; export TSV.
+    `sd` is an already-open (possibly already locked) state directory owned by the caller."""
     kd = {g: kanjidic_keyword(conn, g) for g, _, _ in obs}
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    sd = StateDir(state_dir, create=True)
+    own = sd is None
+    if own:
+        sd = StateDir(state_dir, create=True)
     try:
         sd.lock()
         old = load_state(sd)
@@ -662,7 +675,28 @@ def commit(state_dir, glyph, obs, conn):
         stats.update(changed=changed, checked_total=len(new["checked"]), differences_total=len(new["differences"]))
         return stats
     finally:
+        if own:
+            sd.close()
+
+
+def already_checked(state_dir, glyph):
+    """Pre-request check of an existing state directory. Returns (StateDir, stats):
+    stats is set when `glyph` is already checked (no request needed). The returned
+    StateDir holds the lock when a lock file exists, so a second run against the
+    same directory cannot request concurrently; nothing is created or written."""
+    if not os.path.lexists(state_dir):
+        return None, None
+    sd = StateDir(state_dir, create=False)
+    try:
+        sd.lock(create=False)
+        s = load_state(sd)
+    except BaseException:
         sd.close()
+        raise
+    if glyph in s["checked"]:
+        return sd, {"already_checked": True, "checked_total": len(s["checked"]),
+                    "differences_total": len(s["differences"])}
+    return sd, None
 
 
 def export(state_dir):
@@ -714,7 +748,14 @@ def run(argv, conn_factory=None):
     state_dir = state_dir_path(args.state_dir)
     preflight_state_dir(state_dir)
     conn = open_lexicon(args.db)
+    sd = None
     try:
+        if args.cmd == "live":
+            # Skip redundant requests: a checked glyph never needs the capture or network.
+            sd, done = already_checked(state_dir, args.glyph)
+            if done:
+                report(done)
+                return 0
         if args.cmd == "replay":
             try:
                 page = read_private_input(args.page, MAX_PAGE_BYTES).decode("utf-8")
@@ -738,9 +779,11 @@ def run(argv, conn_factory=None):
                 print("\n".join(structure_report(page)))
             raise
         del page
-        report(commit(state_dir, args.glyph, obs, conn))
+        report(commit(state_dir, args.glyph, obs, conn, sd))
         return 0
     finally:
+        if sd is not None:
+            sd.close()
         conn.close()
 
 

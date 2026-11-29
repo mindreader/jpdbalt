@@ -82,6 +82,10 @@ It builds and owns its database in the cache directory. That database is keyed b
 
 Routes, errors and the disabled-by-default NixOS module are documented in [docs/http-usage.md](docs/http-usage.md). The design notes are in [docs/http-design.md](docs/http-design.md).
 
+## Private keyword comparison
+
+[docs/jpdb-keywords.md](docs/jpdb-keywords.md) describes a private, single-page tool that compares one JPDB kanji page's keywords with KANJIDIC, using your own captured session. Its results stay in a private state directory.
+
 ## Estimates
 
 JPDB supplies ranks for many spellings with readings and some kana spellings without readings; lower means more frequent. Entries show that original rank as `rank N`. The estimates below combine ranks using the weight

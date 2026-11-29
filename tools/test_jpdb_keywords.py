@@ -345,6 +345,39 @@ class LiveTests(Base):
         self.assertEqual((r[2], conn.requests), ("capture-cookie", []))
         self.assertFalse(self.state.exists())
 
+    def test_checked_glyph_skips_capture_and_transport(self):
+        (r, conn) = self.live(FakeResp(body=page().encode()))
+        self.assertEqual((r[0], len(conn.requests)), (0, 1))
+        snapshot = {n: (self.state / n).read_bytes() for n in ("state.json", "differences.tsv", "lock")}
+        # Second live run: no capture needed (even missing/bad), transport never built.
+        for cap in (None, "garbage"):
+            if cap is None:
+                self.cap.unlink(missing_ok=True)
+            else:
+                self.cap.write_text(cap)
+            built = []
+            argv = ["live", "--live", "--glyph", GLYPH, "--capture", str(self.cap), "--state-dir", str(self.state),
+                    "--db", str(self.db)]
+            code, out, err = self.run_cli(*argv, conn_factory=lambda: built.append(1))
+            self.assertEqual((code, err, built), (0, "", []))
+            self.assertEqual(out.strip(), "already_checked=1 checked_total=1 differences_total=3")
+        self.assertEqual(snapshot, {n: (self.state / n).read_bytes() for n in snapshot})
+
+    def test_unchecked_glyph_with_bad_state_or_held_lock_never_requests(self):
+        self.replay(page(keyword="little", components=None), glyph="小")
+        sd = jk.StateDir(str(self.state), create=False)
+        try:
+            sd.lock()
+            (r, conn) = self.live(FakeResp(body=page().encode()))
+            self.assertEqual((r[2], conn.requests), ("state-locked", []))
+        finally:
+            sd.close()
+        (self.state / "state.json").write_text("{}")
+        before = (self.state / "state.json").read_bytes()
+        (r, conn) = self.live(FakeResp(body=page().encode()))
+        self.assertEqual((r[2], conn.requests), ("state-invalid", []))
+        self.assertEqual((self.state / "state.json").read_bytes(), before)
+
     def test_bad_responses_write_nothing(self):
         for resp, code in ((FakeResp(302, headers={"location": "/login"}), "http-status"),
                            (FakeResp(403), "http-status"),
