@@ -42,7 +42,7 @@ MAX_NODES = 200_000
 MAX_LABEL_CHARS = 200
 SESSION_COOKIE = "sid"
 STATE_FORMAT = "jpdbalt-keywords"
-STATE_VERSION = 1
+STATE_VERSION = 2
 STATE_NAME = "state.json"
 TSV_NAME = "differences.tsv"
 LOCK_NAME = "lock"
@@ -677,29 +677,85 @@ class StateDir:
         os.fsync(self.dfd)
 
 
+TIME_FMT = "%Y-%m-%dT%H:%M:%SZ"
+STATE_KEYS = {"format", "version", "checked", "differences", "known", "attempts", "last_attempt_at", "progress"}
+
+
 def empty_state():
-    return {"format": STATE_FORMAT, "version": STATE_VERSION, "checked": {}, "differences": {}}
+    return {"format": STATE_FORMAT, "version": STATE_VERSION, "checked": {}, "differences": {},
+            "known": {}, "attempts": {}, "last_attempt_at": None, "progress": {"slots": 0}}
+
+
+def parse_time(v):
+    try:
+        return datetime.datetime.strptime(v, TIME_FMT).replace(tzinfo=datetime.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        raise Fail("state-invalid") from None
+
+
+def fmt_time(epoch):
+    return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime(TIME_FMT)
+
+
+def _label_ok(v, nullable=False):
+    if v is None:
+        return nullable
+    try:
+        return isinstance(v, str) and clean_label(v) == v
+    except Fail:
+        return False
+
+
+def _at_ok(v):
+    return isinstance(v, dict) and set(v) == {"at"} and isinstance(v["at"], str) and parse_time(v["at"]) is not None
 
 
 def validate_state(s):
-    ok = (isinstance(s, dict) and set(s) == {"format", "version", "checked", "differences"}
-          and s["format"] == STATE_FORMAT and s["version"] == STATE_VERSION
-          and isinstance(s["checked"], dict) and isinstance(s["differences"], dict))
+    """State v2. `checked`: fetched pages; `differences`: glyph → JPDB vs KANJIDIC;
+    `known`: every observed glyph → JPDB label (None = matched KANJIDIC, label not
+    retained, only from v1 migration); `attempts`: requested but unresolved pages
+    (never retried automatically); `last_attempt_at`: wall time of the last request;
+    `progress.slots`: batch requests made (drives the every-fifth rare slot)."""
+    ok = (isinstance(s, dict) and set(s) == STATE_KEYS and s["format"] == STATE_FORMAT
+          and s["version"] == STATE_VERSION
+          and all(isinstance(s[k], dict) for k in ("checked", "differences", "known", "attempts", "progress")))
+    if ok:
+        ok = (set(s["progress"]) == {"slots"} and type(s["progress"]["slots"]) is int and s["progress"]["slots"] >= 0
+              and (s["last_attempt_at"] is None or (isinstance(s["last_attempt_at"], str)
+                                                   and parse_time(s["last_attempt_at"]) is not None)))
     if ok:
         for g, v in s["checked"].items():
-            ok = ok and single_han(g) and isinstance(v, dict) and set(v) == {"at"} and isinstance(v["at"], str)
+            ok = ok and single_han(g) and _at_ok(v)
+        for g, v in s["attempts"].items():
+            ok = ok and single_han(g) and _at_ok(v) and g not in s["checked"]
+        for g, v in s["known"].items():
+            ok = ok and valid_glyph(g) and isinstance(v, dict) and set(v) == {"jpdb"} and _label_ok(v["jpdb"], True)
         for g, v in s["differences"].items():
             ok = (ok and valid_glyph(g) and isinstance(v, dict) and set(v) == {"jpdb", "kanjidic"}
-                  and isinstance(v["jpdb"], str) and (v["kanjidic"] is None or isinstance(v["kanjidic"], str)))
-            if ok:
-                try:
-                    ok = clean_label(v["jpdb"]) == v["jpdb"] and (
-                        v["kanjidic"] is None or clean_label(v["kanjidic"]) == v["kanjidic"])
-                except Fail:
-                    ok = False
+                  and _label_ok(v["jpdb"]) and _label_ok(v["kanjidic"], True) and g in s["known"])
     if not ok:
         raise Fail("state-invalid")
     return s
+
+
+def migrate_v1(s):
+    """v1 → v2: differences become known labels; checked pages without a difference
+    matched KANJIDIC (label not retained). Equal v1 components are unrecoverable."""
+    ok = (isinstance(s, dict) and set(s) == {"format", "version", "checked", "differences"}
+          and s["format"] == STATE_FORMAT and s["version"] == 1
+          and isinstance(s["checked"], dict) and isinstance(s["differences"], dict))
+    if not ok:
+        raise Fail("state-invalid")
+    new = empty_state()
+    new["checked"] = s["checked"]
+    new["differences"] = s["differences"]
+    for g in s["checked"]:
+        new["known"][g] = {"jpdb": None}
+    for g, v in s["differences"].items():
+        if not isinstance(v, dict):
+            raise Fail("state-invalid")
+        new["known"][g] = {"jpdb": v.get("jpdb")}
+    return validate_state(new)
 
 
 def load_state(sd):
@@ -707,9 +763,12 @@ def load_state(sd):
     if raw is None:
         return empty_state()
     try:
-        return validate_state(json.loads(raw.decode("utf-8")))
+        s = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         raise Fail("state-invalid") from None
+    if isinstance(s, dict) and s.get("version") == 1:
+        return migrate_v1(s)
+    return validate_state(s)
 
 
 def encode_state(s):
@@ -728,8 +787,10 @@ def apply_observations(state, glyph, obs, keyword_of, now):
     """New state: requested glyph checked; each observed glyph's difference set or cleared."""
     new = copy.deepcopy(state)
     new["checked"].setdefault(glyph, {"at": now})
+    new["attempts"].pop(glyph, None)
     stats = {"observed": len(obs), "differences": 0}
     for g, label, _role in obs:
+        new["known"][g] = {"jpdb": label}
         k = keyword_of(g)
         if label != k:
             new["differences"][g] = {"jpdb": label, "kanjidic": k}
@@ -743,7 +804,7 @@ def commit(state_dir, glyph, obs, conn, sd=None):
     """Validate, then under the lock reload, apply and atomically replace state; export TSV.
     `sd` is an already-open (possibly already locked) state directory owned by the caller."""
     kd = {g: kanjidic_keyword(conn, g) for g, _, _ in obs}
-    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now = fmt_time(datetime.datetime.now(datetime.timezone.utc).timestamp())
     own = sd is None
     if own:
         sd = StateDir(state_dir, create=True)
@@ -751,7 +812,7 @@ def commit(state_dir, glyph, obs, conn, sd=None):
         sd.lock()
         old = load_state(sd)
         new, stats = apply_observations(old, glyph, obs, kd.__getitem__, now)
-        changed = new != old
+        changed = new != old or sd.read(STATE_NAME) is None
         if changed:
             sd.replace(STATE_NAME, encode_state(new))
         tsv = render_tsv(new)
@@ -795,13 +856,163 @@ def export(state_dir):
         sd.close()
 
 
+# ---------- batch ----------
+
+BATCH_MAX = 25
+BATCH_DEFAULT = 5
+SPACING_S = 30.0
+RARE_EVERY = 5
+RARE_FROM_RANK = 3001  # kanji_freq score_rank of the "rare" band; unranked counts as rare
+
+
+class RealClock:
+    monotonic = staticmethod(__import__("time").monotonic)
+    time = staticmethod(__import__("time").time)
+    sleep = staticmethod(__import__("time").sleep)
+
+
+def load_candidates(conn):
+    """{glyph: (direct components, score_rank or None)} for single-Han KANJIDIC glyphs."""
+    try:
+        rows = conn.execute("SELECT k.ch, f.score_rank FROM kanji k LEFT JOIN kanji_freq f ON f.ch = k.ch").fetchall()
+        comps = conn.execute("SELECT ch, element FROM kanjivg_group WHERE depth = 1 AND element IS NOT NULL "
+                             "ORDER BY ch, ord").fetchall()
+    except sqlite3.Error:
+        raise Fail("db-unreadable") from None
+    direct = {}
+    for ch, el in comps:
+        if valid_glyph(el) and el != ch and el not in direct.setdefault(ch, []):
+            direct[ch].append(el)
+    return {ch: (tuple(direct.get(ch, ())), rank) for ch, rank in rows if single_han(ch)}
+
+
+def plan_batch(state, cands, limit):
+    """Greedy coverage-first order: most unseen glyphs among self + direct components,
+    then local frequency (score_rank, unranked last), then code point. Slot numbers
+    continue from persisted progress; every fifth slot takes a rare/unranked glyph
+    when one is available. Checked and unresolved glyphs are never selected."""
+    seen = set(state["known"])
+    excluded = set(state["checked"]) | set(state["attempts"])
+    pool = {g: c for g, c in cands.items() if g not in excluded}
+    plan = []
+    slot = state["progress"]["slots"]
+    while pool and len(plan) < limit:
+        slot += 1
+        rare_slot = slot % RARE_EVERY == 0
+        def key(item):
+            g, (comps, rank) = item
+            gain = len({g, *comps} - seen)
+            return (-gain, rank is None, rank or 0, ord(g))
+        items = pool.items()
+        if rare_slot:
+            rare = [it for it in items if it[1][1] is None or it[1][1] >= RARE_FROM_RANK]
+            items = rare or items
+        g, (comps, rank) = min(items, key=key)
+        gain = len({g, *comps} - seen)
+        plan.append({"glyph": g, "slot": slot, "rare_slot": rare_slot and (rank is None or rank >= RARE_FROM_RANK),
+                     "gain": gain})
+        seen |= {g, *comps}
+        del pool[g]
+    return plan
+
+
+def batch_preview(state, cands, plan):
+    all_targets = set(cands)
+    for comps, _ in cands.values():
+        all_targets |= set(comps)
+    lines = [
+        f"candidates={len(cands)} glyphs_total={len(all_targets)} known={len(state['known'])} "
+        f"checked={len(state['checked'])} unresolved={len(state['attempts'])} slots_used={state['progress']['slots']}",
+        f"planned={len(plan)} new_glyphs={sum(p['gain'] for p in plan)} rare_slots={sum(p['rare_slot'] for p in plan)}",
+    ]
+    lines += [f"  {p['slot']:>4} {p['glyph']} U+{ord(p['glyph']):04X} +{p['gain']}{' rare' if p['rare_slot'] else ''}"
+              for p in plan]
+    return lines
+
+
+def run_batch(args, state_dir, conn, conn_factory, clock):
+    if not 1 <= args.limit <= BATCH_MAX:
+        raise Fail("batch-limit")
+    cands = load_candidates(conn)
+    if not args.live:
+        # Offline preview: no capture, no network, no writes.
+        if os.path.lexists(state_dir):
+            sd = StateDir(state_dir, create=False)
+            try:
+                sd.lock(create=False)
+                state = load_state(sd)
+            finally:
+                sd.close()
+        else:
+            state = empty_state()
+        print("\n".join(batch_preview(state, cands, plan_batch(state, cands, args.limit))))
+        return 0
+    _ignored, sid = load_capture(args.capture, auth_only=True)
+    if conn_factory is None:
+        ctx = tls_context()
+
+        def conn_factory():
+            return http.client.HTTPSConnection(HOST, 443, timeout=TIMEOUT_S, context=ctx)
+    stats = {"attempted": 0, "succeeded": 0, "new_differences": 0}
+    sd = StateDir(state_dir, create=True)
+    error = None
+    try:
+        sd.lock()  # held for the whole run
+        state = load_state(sd)
+        plan = plan_batch(state, cands, args.limit)
+        last_mono = None
+        for p in plan:
+            g = p["glyph"]
+            # Spacing: monotonic within the run; persisted wall time across runs (a
+            # clock that moved backwards, or an unparsable gap, waits the full period).
+            if last_mono is not None:
+                wait = SPACING_S - (clock.monotonic() - last_mono)
+            elif state["last_attempt_at"] is not None:
+                gap = clock.time() - parse_time(state["last_attempt_at"])
+                wait = SPACING_S - gap if gap >= 0 else SPACING_S
+            else:
+                wait = 0.0
+            if wait > 0:
+                clock.sleep(wait)
+            # Durable attempt record before the request; a failed write stops here.
+            state = copy.deepcopy(state)
+            state["attempts"][g] = {"at": fmt_time(clock.time())}
+            state["last_attempt_at"] = state["attempts"][g]["at"]
+            state["progress"]["slots"] = p["slot"]
+            try:
+                sd.replace(STATE_NAME, encode_state(state))
+            except OSError:
+                raise Fail("state-write") from None
+            last_mono = clock.monotonic()
+            stats["attempted"] += 1
+            try:
+                page = fetch_page(g, sid, conn_factory)
+                obs = parse_page(page, g)
+            except Fail as f:
+                error = f
+                break
+            del page
+            r = commit(state_dir, g, obs, conn, sd)
+            state = load_state(sd)
+            stats["succeeded"] += 1
+            stats["new_differences"] += r["differences"]
+        stats.update(known_total=len(state["known"]), checked_total=len(state["checked"]),
+                     differences_total=len(state["differences"]), unresolved_total=len(state["attempts"]))
+    finally:
+        sd.close()
+    report(stats)
+    if error is not None:
+        raise error
+    return 0
+
+
 # ---------- CLI ----------
 
 def report(stats):
     print(" ".join(f"{k}={int(v) if isinstance(v, bool) else v}" for k, v in stats.items()))
 
 
-def run(argv, conn_factory=None):
+def run(argv, conn_factory=None, clock=None):
     ap = argparse.ArgumentParser(prog="jpdb_keywords.py", description="Private JPDB kanji keyword comparison.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     cc = sub.add_parser("check-capture", help="validate the captured request offline")
@@ -819,6 +1030,12 @@ def run(argv, conn_factory=None):
     for p in (lv, rp):
         p.add_argument("--state-dir", required=True)
         p.add_argument("--db", required=True)
+    bt = sub.add_parser("batch", help="coverage-first preview; with --live, a small serial batch")
+    bt.add_argument("--live", action="store_true", help="make the requests (otherwise offline preview)")
+    bt.add_argument("--limit", type=int, default=BATCH_DEFAULT, help=f"pages this run (1-{BATCH_MAX})")
+    bt.add_argument("--capture", help="auth source (sid only); required with --live")
+    bt.add_argument("--state-dir", required=True)
+    bt.add_argument("--db", required=True)
     ex = sub.add_parser("export", help="regenerate the TSV from committed state (offline)")
     ex.add_argument("--state-dir", required=True)
     args = ap.parse_args(argv)
@@ -830,6 +1047,16 @@ def run(argv, conn_factory=None):
     if args.cmd == "export":
         report(export(state_dir_path(args.state_dir)))
         return 0
+    if args.cmd == "batch":
+        if args.live and not args.capture:
+            raise Fail("capture-required")
+        state_dir = state_dir_path(args.state_dir)
+        preflight_state_dir(state_dir)
+        conn = open_lexicon(args.db)
+        try:
+            return run_batch(args, state_dir, conn, conn_factory, clock or RealClock())
+        finally:
+            conn.close()
     if not single_han(args.glyph):
         raise Fail("glyph-invalid")
     state_dir = state_dir_path(args.state_dir)

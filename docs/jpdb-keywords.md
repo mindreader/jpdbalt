@@ -27,11 +27,36 @@
 - **Operator pilot (`--pilot-auth-only`).** This is a one-off exception, valid only for `--glyph 彼`. The capture may come from any page, as long as it has exactly one `https://jpdb.io` URL (exact authority: no port or userinfo) and passes the same strict parsing. Only its `sid=…` pair is used. The captured URL, the other cookie pairs and all captured headers are discarded. The single request goes to `/kanji/%E5%BD%BC`, encoded independently by the tool.
 - **Structure output uses fixed tokens only.** On a failed parse, live runs print only tag and class names from the tool's fixed allowlists, auth flags, and counts of fixed UI labels. Any other site tag or class appears only as `x`.
 
+## Batch
+
+`batch` chooses kanji pages coverage-first.
+- **Candidates:** every single-kanji KANJIDIC glyph in the lexicon, with its immediate KanjiVG components.
+- **Order:** greedily, the most not-yet-known glyphs among the page's own glyph and its direct components; then local estimated frequency (`kanji_freq` rank, unranked last); then code point.
+- **Rare slot:** every fifth request overall (counted from persisted progress) goes to a rare (rank ≥ 3,001) or unranked glyph when one is left.
+- **Never selected:** checked pages and unresolved attempts.
+
+Without `--live` it only previews counts and the planned glyphs. It reads state read-only and does not open the capture or the network.
+
+With `--live` it makes at most `--limit` requests (default 5, maximum 25), one at a time, while holding the state lock for the whole run.
+- Auth works as in the pilot: only the capture's `sid` pair is used, and each glyph gets its own canonical `/kanji/<encoded glyph>` URL.
+- **Spacing:** request starts are at least 30 s apart, using a monotonic clock within a run. A new run first waits out 30 s from the persisted `last_attempt_at`, or the full 30 s if the clock went backwards.
+- **Before each request:** the glyph is durably recorded under `attempts`, with progress and time, by atomic replace. A failed write stops before the network.
+- **After each parsed page:** the page is checkpointed as checked, with its labels in `known` and its differences, and the TSV is updated.
+- **On failure:** any HTTP, auth, parse or write failure stops the run. The glyph stays an unresolved attempt and is never retried automatically.
+
+The output is counts only: `attempted`, `succeeded`, `new_differences` and the totals.
+
 ## State
 
 Use a dedicated directory outside the checkout, for example `~/.local/state/jpdbalt-keywords`.
 
 - **Directory rules:** it must be mode 0700, owned by you, and not a symlink; symlinked path components are rejected. It is created 0700 on the first commit.
+- **State version 2** adds:
+  - `known`: every observed glyph → its JPDB label, including labels equal to KANJIDIC;
+  - `attempts`: unresolved requests;
+  - `last_attempt_at` and `progress.slots`.
+
+  A version 1 file is migrated on load. Differences become known labels, and checked pages without a difference become known with `jpdb: null` (matched KANJIDIC, label not kept). Components that matched in v1 were never stored and are not refetched.
 - **`state.json`** is the authoritative record of checked glyphs and differences, mode 0600.
   - Each run holds `lock` and rereads the file.
   - It writes only if something changed: the checked glyph and its differences are replaced together in one same-directory atomic rename.
@@ -47,6 +72,8 @@ python3 tools/jpdb_keywords.py check-capture --capture ~/bit/jpdb-kanji-req.txt 
 python3 tools/jpdb_keywords.py live --live --glyph 待 --capture ~/bit/jpdb-kanji-req.txt --state-dir "$state" --db "$db"
 # again for the same glyph: "already_checked=1 …", no capture read, no request
 python3 tools/jpdb_keywords.py live --live --pilot-auth-only --glyph 彼 --capture ~/bit/jpdb-kanji-req.txt --state-dir "$state" --db "$db"   # operator pilot
+python3 tools/jpdb_keywords.py batch --limit 25 --state-dir "$state" --db "$db"     # offline preview
+python3 tools/jpdb_keywords.py batch --live --limit 25 --capture ~/bit/jpdb-kanji-req.txt --state-dir "$state" --db "$db"
 python3 tools/jpdb_keywords.py export --state-dir "$state"                        # offline TSV rebuild
 ```
 

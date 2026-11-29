@@ -266,6 +266,7 @@ class StateTests(Base):
         self.replay(page())
         s = self.load()
         s["differences"]["小"] = {"jpdb": "other", "kanjidic": "little"}
+        s["known"]["小"] = {"jpdb": "other"}
         (self.state / "state.json").write_text(json.dumps(s))
         self.replay(page(keyword="synthetic-wait-2"))
         s2 = self.load()
@@ -488,6 +489,214 @@ class LiveTests(Base):
                 self.assertEqual(len(conn.requests), 1)
                 self.assertFalse(self.state.exists())
                 self.assertNotIn("synthetic", r[1])
+
+
+class FakeClock:
+    def __init__(self, start=1_800_000_000.0):
+        self.wall, self.mono, self.sleeps = start, 1000.0, []
+
+    def time(self):
+        return self.wall
+
+    def monotonic(self):
+        return self.mono
+
+    def sleep(self, s):
+        self.sleeps.append(s)
+        self.wall += s
+        self.mono += s
+
+
+def batch_db(path):
+    """Synthetic lexicon: 10 glyphs with frequency ranks and KanjiVG direct components."""
+    make_db(path)
+    c = sqlite3.connect(path)
+    c.executescript(
+        "CREATE TABLE kanji_freq (ch TEXT PRIMARY KEY, score_rank INTEGER);"
+        "CREATE TABLE kanjivg_group (ch TEXT, ord INTEGER, depth INTEGER, element TEXT);")
+    glyphs = {"明": 10, "日": 1, "月": 2, "林": 30, "木": 5, "森": 40, "休": 50, "人": 3, "鬱": 4000, "丙": None}
+    for g, r in glyphs.items():
+        c.execute("INSERT OR IGNORE INTO kanji VALUES (?, ?)", (g, json.dumps([f"kd-{g}"])))
+        if r is not None:
+            c.execute("INSERT INTO kanji_freq VALUES (?, ?)", (g, r))
+    comps = {"明": "日月", "林": "木木", "森": "木林", "休": "亻木", "鬱": "林缶"}
+    for g, parts in comps.items():
+        c.execute("INSERT INTO kanjivg_group VALUES (?, 0, 0, ?)", (g, g))
+        for i, el in enumerate(parts, 1):
+            c.execute("INSERT INTO kanjivg_group VALUES (?, ?, 1, ?)", (g, i, el))
+    c.commit()
+    c.close()
+
+
+class BatchTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.db = self.root / "batch.sqlite"
+        batch_db(self.db)
+        self.cap.write_text(capture(url="https://jpdb.io/vocabulary/1/a/b?lang=english#a",
+                                    cookie_opt="-b 'theme=dark; sid=synthetic0123'"))
+        self.clock = FakeClock()
+        self.conns = []
+
+    def respond(self, fail_at=None, fail=None):
+        """Factory serving a valid page for whatever glyph is requested."""
+        def factory():
+            test = self
+
+            class Conn(FakeConn):
+                def request(self, method, path, headers):
+                    super().request(method, path, headers)
+                    g = jk.urllib.parse.unquote(path[len("/kanji/"):])
+                    test.clock.wall += 1
+                    test.clock.mono += 1
+                    if fail_at is not None and len(test.conns) == fail_at:
+                        self.resp = fail
+                    else:
+                        self.resp = FakeResp(body=page(keyword=f"kw-{g}", components=None).encode())
+            c = Conn(None)
+            self.conns.append(c)
+            return c
+        return factory
+
+    def batch(self, *extra, factory=None):
+        argv = ["batch", "--state-dir", str(self.state), "--db", str(self.db), *extra]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = jk.run(argv, factory, self.clock)
+            except jk.Fail as f:
+                code = 1
+                err.write(f.code)
+        return code, out.getvalue(), err.getvalue()
+
+    def requested(self):
+        return [jk.urllib.parse.unquote(c.requests[0][1][len("/kanji/"):]) for c in self.conns]
+
+    def test_offline_preview_is_coverage_first_and_touches_nothing(self):
+        self.cap.unlink()
+        code, out, err = self.batch("--limit", "5")
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        self.assertIn("candidates=14", lines[0])
+        self.assertIn("planned=5", lines[1])
+        order = [l.split()[1] for l in lines[2:]]
+        # Greedy unseen gain (self + direct components), ties by local rank; slot 5 is rare.
+        self.assertEqual(order, ["明", "森", "休", "鬱", "丙"])
+        self.assertIn("rare", lines[2 + 4])
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.conns, [])
+
+    def test_live_batch_spacing_checkpoints_and_resume(self):
+        code, out, err = self.batch("--live", "--capture", str(self.cap), "--limit", "3", factory=self.respond())
+        self.assertEqual(code, 0, err)
+        self.assertIn("attempted=3 succeeded=3", out)
+        self.assertEqual(self.clock.sleeps, [29.0, 29.0], "≥30 s between request starts")
+        s = self.load()
+        first = self.requested()
+        self.assertEqual(set(s["checked"]), set(first))
+        self.assertEqual((s["attempts"], s["progress"]["slots"]), ({}, 3))
+        for g in first:
+            self.assertEqual(s["known"][g], {"jpdb": f"kw-{g}"})
+        for c in self.conns:
+            self.assertEqual(c.requests[0][2]["Cookie"], "sid=synthetic0123")
+        self.assertNotIn("synthetic0123", out + err)
+        # Restart soon after: waits out the persisted cooldown; never re-requests checked glyphs.
+        self.clock.wall += 10
+        self.clock.sleeps.clear()
+        code, out, err = self.batch("--live", "--capture", str(self.cap), "--limit", "2", factory=self.respond())
+        self.assertEqual(code, 0, err)
+        self.assertAlmostEqual(self.clock.sleeps[0], 19.0)
+        self.assertEqual(len(set(self.requested())), 5)
+        self.assertEqual(self.load()["progress"]["slots"], 5)
+        # Fifth slot overall went to a rare/unranked glyph.
+        self.assertIn(self.requested()[4], ("鬱", "丙"))
+        tsv = (self.state / "differences.tsv").read_bytes()
+        (self.state / "differences.tsv").unlink()
+        self.assertEqual(self.run_cli("export", "--state-dir", str(self.state))[0], 0)
+        self.assertEqual((self.state / "differences.tsv").read_bytes(), tsv)
+
+    def test_failure_halts_keeps_unresolved_and_never_retries(self):
+        code, out, err = self.batch("--live", "--capture", str(self.cap), "--limit", "5",
+                                    factory=self.respond(fail_at=2, fail=FakeResp(403)))
+        self.assertEqual((code, err), (1, "http-status"))
+        self.assertIn("attempted=2 succeeded=1", out)
+        self.assertEqual(len(self.conns), 2)
+        s = self.load()
+        failed = self.requested()[1]
+        self.assertEqual(set(s["attempts"]), {failed})
+        self.assertNotIn(failed, s["checked"])
+        # Next run (preview and live) skips both the checked and the unresolved glyph.
+        self.conns.clear()
+        self.batch("--live", "--capture", str(self.cap), "--limit", "3", factory=self.respond())
+        self.assertNotIn(failed, self.requested())
+        self.assertEqual(set(self.load()["attempts"]), {failed})
+
+    def test_parse_failure_and_auth_failure_halt(self):
+        bad = FakeResp(body=page(nav='<a href="/login">x</a>').encode())
+        code, out, err = self.batch("--live", "--capture", str(self.cap), "--limit", "4",
+                                    factory=self.respond(fail_at=1, fail=bad))
+        self.assertEqual((code, err, len(self.conns)), (1, "auth-unproven", 1))
+        self.assertEqual(self.load()["checked"], {})
+        self.assertEqual(len(self.load()["attempts"]), 1)
+
+    def test_attempt_is_durable_before_request_and_write_failure_blocks_network(self):
+        seen = []
+        test = self
+
+        def factory():
+            seen.append(json.loads((test.state / "state.json").read_text())["attempts"].copy())
+            return self.respond()()
+        self.batch("--live", "--capture", str(self.cap), "--limit", "2", factory=factory)
+        self.assertEqual([len(a) for a in seen], [1, 1])
+        self.conns.clear()
+        real = jk.StateDir.replace
+
+        def broken(self_, name, data):
+            raise OSError("disk full")
+        jk.StateDir.replace = broken
+        try:
+            code, out, err = self.batch("--live", "--capture", str(self.cap), "--limit", "2", factory=self.respond())
+        finally:
+            jk.StateDir.replace = real
+        self.assertEqual(self.conns, [])
+        self.assertEqual((code, err), (1, "state-write"))
+
+    def test_limits_capture_and_lock(self):
+        self.assertEqual(self.batch("--limit", "26")[2], "batch-limit")
+        self.assertEqual(self.batch("--limit", "0")[2], "batch-limit")
+        self.assertEqual(self.batch("--live")[2], "capture-required")
+        self.cap.write_text(capture(cookie_opt="-b 'theme=dark'"))
+        self.assertEqual(self.batch("--live", "--capture", str(self.cap), factory=self.respond())[2], "capture-cookie")
+        self.assertEqual(self.conns, [])
+        self.assertFalse(self.state.exists())
+        self.cap.write_text(capture(cookie_opt="-b 'sid=synthetic0123'"))
+        self.batch("--live", "--capture", str(self.cap), "--limit", "1", factory=self.respond())
+        sd = jk.StateDir(str(self.state), create=False)
+        try:
+            sd.lock()
+            self.conns.clear()
+            self.assertEqual(self.batch("--live", "--capture", str(self.cap), factory=self.respond())[2], "state-locked")
+            self.assertEqual(self.conns, [])
+        finally:
+            sd.close()
+
+    def test_v1_migration(self):
+        self.state.mkdir(mode=0o700)
+        self.state.chmod(0o700)
+        v1 = {"format": "jpdbalt-keywords", "version": 1, "checked": {"彼": {"at": "2026-11-29T10:14:00Z"}},
+              "differences": {"彼": {"jpdb": "he", "kanjidic": "he"}, "皮": {"jpdb": "skin-x", "kanjidic": "pelt"}}}
+        v1["differences"].pop("彼")
+        f = self.state / "state.json"
+        f.write_text(json.dumps(v1))
+        f.chmod(0o600)
+        code, out, _ = self.batch("--limit", "3")
+        self.assertIn("known=2 checked=1 unresolved=0", out)
+        self.batch("--live", "--capture", str(self.cap), "--limit", "1", factory=self.respond())
+        s = self.load()
+        self.assertEqual(s["version"], 2)
+        self.assertEqual(s["known"]["彼"], {"jpdb": None})
+        self.assertEqual(s["known"]["皮"], {"jpdb": "skin-x"})
+        self.assertNotIn("彼", self.requested())
 
 
 if __name__ == "__main__":
