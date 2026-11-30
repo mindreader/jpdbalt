@@ -60,7 +60,7 @@ db="$HOME/jpdbalt.sqlite"
 
 Without a flag, lookup tries words first: exact spelling or reading, romaji converted to kana, and deinflection. If the whole query misses, it tries the longest leading run of Japanese characters (`行ってしまいましょうか` → `行ってしまいましょう` + `か`) and shows the matched text and remainder. Only when nothing matches does it fall back to a kanji card for a single character, then to English meanings. Exit status is 0 for a result, 1 for no match and 2 for usage or other errors. Matching, grouping and ordering rules are in [docs/lookup.md](docs/lookup.md).
 
-`import` and `lookup` read the path from `JPDBALT_DB` when `--db` is absent; an explicit `--db` always wins, and an empty variable is an error. The server ignores it. On NixOS, for example:
+`import` and `lookup` read the path from `JPDBALT_DB` when `--db` is absent; an explicit `--db` always wins, and an empty variable is an error. `lookup` can also query a running server instead (see [Lookup through the server](#lookup-through-the-server)). The server ignores `JPDBALT_DB`. On NixOS, for example:
 
 ```nix
 environment.variables.JPDBALT_DB = "/home/alice/jpdbalt.sqlite";
@@ -89,6 +89,37 @@ The server binds only to `127.0.0.1`, answers GET only and returns the same resu
 It builds and owns its database in the cache directory. That database is keyed by a hash of the six source archives, the schema version and the server executable. A matching cache is reused. Otherwise the server imports into a staging file, validates it, and atomically replaces the old database. A failed rebuild leaves the previous file in place, and the server does not serve stale data.
 
 Routes, errors and the disabled-by-default NixOS module are documented in [docs/http-usage.md](docs/http-usage.md). The design notes are in [docs/http-design.md](docs/http-design.md).
+
+### Lookup through the server
+
+```sh
+./result/bin/jpdbalt lookup --server http://127.0.0.1:7457 --pick 2 tsuku --vocabulary
+export JPDBALT_URL=http://127.0.0.1:7457
+./result/bin/jpdbalt lookup --kanji 時 --kanji-reading toki
+```
+
+`lookup --server URL` sends the same query to `GET /v1/lookup` and prints the same text as a local lookup, including all modes and flags. Exit status is 1 when the server reports no match and 2 for usage, connection, TLS, HTTP or response errors.
+
+The backend is chosen in this order:
+
+1. `--db` or `--server`; giving both is an error.
+2. A non-empty `JPDBALT_URL`.
+3. `JPDBALT_DB`.
+
+There is no fallback between them, and `import` is always local.
+
+- **URLs:** only `http://` and `https://` URLs with a host (and optional path prefix) are accepted. User info, queries and fragments are rejected.
+- **Requests:** queries are percent-encoded, so glob or shell characters are sent literally. Control characters in the query are rejected.
+- **curl:** requests use curl, which the Nix package pins along with a CA bundle. `CURL_CA_BUNDLE` or `SSL_CERT_FILE` overrides the bundle. User `.curlrc` files and proxy settings are ignored, and redirects are not followed.
+- **Limits:** a connection must open within 5 s and a request must finish within 60 s. Responses over 16 MiB are refused.
+- **Untrusted output:** terminal control characters (C0, C1 including ESC, and bidi controls) are stripped from every string the server returns, including error messages. Failures print fixed messages, never curl's own output.
+
+Limitations:
+
+- **Kanji cards:** the keyword, frequency band and vocabulary rows are the server's own values. As in local lookups, the keyword appears only for characters in KANJIDIC.
+- **Shortlists:** rows show the server's finished gloss.
+- **Entry keywords:** `kanji_keywords` from entries is not shown, matching local output.
+- **No-match detection:** exit 1 comes only from the server's `not_found` reply. A wrong URL path (`no such route`) or a response that does not match the v1 shape exits 2.
 
 ## Private keyword comparison
 

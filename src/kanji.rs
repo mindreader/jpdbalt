@@ -724,6 +724,18 @@ pub fn card(conn: &Connection, ch: char, kanji_reading: Option<&str>) -> Result<
 }
 
 pub fn format_card(c: &KanjiCard) -> String {
+    format_card_parts(c, c.shown_vocabulary(), c.vocabulary.len(), c.study_rank.map(|r| (study_band(r), r)))
+}
+
+/// [`format_card`] with the shown vocabulary, its total and the frequency band given
+/// explicitly, for cards received over the API (which sends only the shown rows and
+/// its own band label).
+pub fn format_card_parts(
+    c: &KanjiCard,
+    words: &[crate::shares::GroupWord],
+    total: usize,
+    band: Option<(&str, i64)>,
+) -> String {
     let mut s = format!("{}  U+{:04X}", c.ch, c.ch as u32);
     match &c.kanjidic {
         Some(kd) => {
@@ -760,9 +772,9 @@ pub fn format_card(c: &KanjiCard) -> String {
         None => s.push_str("\n  (not in KANJIDIC)"),
     }
     // Method and caveats live in the README; the card keeps only band and rank.
-    match c.study_rank {
-        Some(rank) => {
-            let _ = write!(s, "\n  Estimated frequency: {} (#{})", study_band(rank), crate::group_digits(rank));
+    match band {
+        Some((band, rank)) => {
+            let _ = write!(s, "\n  Estimated frequency: {band} (#{})", crate::group_digits(rank));
         }
         None => s.push_str("\n  Estimated frequency: unknown"),
     }
@@ -779,14 +791,13 @@ pub fn format_card(c: &KanjiCard) -> String {
         }
     }
 
-    let words = c.shown_vocabulary();
     let shown = words.len();
     match &c.kanji_reading {
         Some(kana) => {
-            let _ = write!(s, "\nVocabulary reading {}【{kana}】 by estimated word rank ({shown} of {}):", c.ch, c.vocabulary.len());
+            let _ = write!(s, "\nVocabulary reading {}【{kana}】 by estimated word rank ({shown} of {total}):", c.ch);
         }
         None => {
-            let _ = write!(s, "\nVocabulary by estimated word rank ({shown} of {}):", c.vocabulary.len());
+            let _ = write!(s, "\nVocabulary by estimated word rank ({shown} of {total}):");
         }
     }
     // Columns are padded by terminal display width (CJK cells count 2), so the rank

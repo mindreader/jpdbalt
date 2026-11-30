@@ -8,16 +8,42 @@ use std::time::Instant;
 const USAGE: &str = "usage:
   jpdbalt sources fetch --sources DIR
   jpdbalt import --sources DIR --db PATH
-  jpdbalt lookup --db PATH [--reading READING] [--pick N] [--vocabulary | --meaning] QUERY
-  jpdbalt lookup --db PATH --kanji CHARACTER [--kanji-reading KANA]
-  jpdbalt lookup --db PATH --used-in-kanji CHARACTER
---db defaults to $JPDBALT_DB for import and lookup; an explicit --db wins.";
+  jpdbalt lookup (--db PATH | --server URL) [--reading READING] [--pick N] [--vocabulary | --meaning] QUERY
+  jpdbalt lookup (--db PATH | --server URL) --kanji CHARACTER [--kanji-reading KANA]
+  jpdbalt lookup (--db PATH | --server URL) --used-in-kanji CHARACTER
+import uses --db, else $JPDBALT_DB. lookup uses --db or --server (not both), else a
+non-empty $JPDBALT_URL, else $JPDBALT_DB. --server queries a running jpdbalt-server.";
 
 fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
     match args.next() {
         Some(v) => Ok(v),
         None => bail!("{flag} needs a value\n{USAGE}"),
     }
+}
+
+enum Backend {
+    Db(PathBuf),
+    Server(String),
+}
+
+/// Explicit `--db`/`--server` (mutually exclusive), then a non-empty `JPDBALT_URL`,
+/// then the `JPDBALT_DB` rules of [`resolve_db`].
+fn resolve_backend(
+    db: Option<PathBuf>,
+    server: Option<String>,
+    env_url: Option<OsString>,
+    env_db: Option<OsString>,
+) -> Result<Backend> {
+    let url = match (db, server, env_url) {
+        (Some(_), Some(_), _) => bail!("--db and --server are mutually exclusive\n{USAGE}"),
+        (Some(db), None, _) => return Ok(Backend::Db(db)),
+        (None, Some(url), _) => url,
+        (None, None, Some(env)) if !env.is_empty() => {
+            env.into_string().map_err(|_| anyhow::anyhow!("JPDBALT_URL is not valid UTF-8"))?
+        }
+        (None, None, _) => return Ok(Backend::Db(resolve_db(None, env_db)?)),
+    };
+    Ok(Backend::Server(jpdbalt::remote::validate_base(&url)?))
 }
 
 /// `--db` wins; otherwise a non-empty `JPDBALT_DB`, kept as raw OS bytes.
@@ -37,12 +63,14 @@ fn run() -> Result<ExitCode> {
         return sources_fetch(args);
     }
     let (mut sources, mut db, mut reading, mut word, mut pick) = (None, None, None, None, None);
+    let mut server = None;
     let mut kanji_reading = None;
     let (mut vocabulary, mut meaning, mut kanji, mut used_in) = (false, false, false, false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--sources" => sources = Some(PathBuf::from(take_value(&mut args, &a)?)),
             "--db" => db = Some(PathBuf::from(take_value(&mut args, &a)?)),
+            "--server" => server = Some(take_value(&mut args, &a)?),
             "--reading" => reading = Some(take_value(&mut args, &a)?),
             "--kanji-reading" => kanji_reading = Some(take_value(&mut args, &a)?),
             "--pick" => match take_value(&mut args, &a)?.parse::<usize>() {
@@ -62,9 +90,12 @@ fn run() -> Result<ExitCode> {
             _ => bail!("unexpected argument {a}\n{USAGE}"),
         }
     }
-    let db = resolve_db(db, std::env::var_os("JPDBALT_DB"))?;
     match cmd.as_str() {
         "import" => {
+            if server.is_some() {
+                bail!("import is always local; --server applies to lookup only\n{USAGE}");
+            }
+            let db = resolve_db(db, std::env::var_os("JPDBALT_DB"))?;
             let Some(sources) = sources else { bail!("--sources is required\n{USAGE}") };
             let t = Instant::now();
             let st = jpdbalt::import(&sources, &db)?;
@@ -73,7 +104,12 @@ fn run() -> Result<ExitCode> {
         }
         "lookup" => {
             let Some(word) = word else { bail!("SPELLING_OR_READING is required\n{USAGE}") };
-            let conn = jpdbalt::open_readonly(&db)?;
+            let backend =
+                resolve_backend(db, server, std::env::var_os("JPDBALT_URL"), std::env::var_os("JPDBALT_DB"))?;
+            let conn = match &backend {
+                Backend::Db(db) => Some(jpdbalt::open_readonly(db)?),
+                Backend::Server(_) => None,
+            };
             if [vocabulary, meaning, kanji, used_in].iter().filter(|&&f| f).count() > 1 {
                 bail!("--vocabulary, --meaning, --kanji and --used-in-kanji are mutually exclusive\n{USAGE}");
             }
@@ -88,7 +124,16 @@ fn run() -> Result<ExitCode> {
             } else {
                 Mode::Auto
             };
-            let outcome = match query::lookup(&conn, &word, mode, reading.as_deref(), pick, kanji_reading.as_deref()) {
+            let (reading, kanji_reading) = (reading.as_deref(), kanji_reading.as_deref());
+            let result = match (&backend, &conn) {
+                (Backend::Server(url), _) => jpdbalt::remote::lookup(url, &word, mode, reading, pick, kanji_reading)
+                    .map(|r| (r.outcome, r.card)),
+                (Backend::Db(_), Some(conn)) => {
+                    query::lookup(conn, &word, mode, reading, pick, kanji_reading).map(|o| (o, None))
+                }
+                (Backend::Db(_), None) => unreachable!(),
+            };
+            let (outcome, card) = match result {
                 Ok(o) => o,
                 Err(query::Error::NotFound(msg)) => {
                     eprintln!("{msg}");
@@ -98,7 +143,13 @@ fn run() -> Result<ExitCode> {
                 Err(query::Error::BadRequest(msg)) => bail!("{msg}"),
                 Err(query::Error::Internal(e)) => return Err(e),
             };
-            print_outcome(&word, &outcome);
+            match (&outcome, card) {
+                (Outcome::Kanji(c), Some(x)) => println!(
+                    "{}",
+                    jpdbalt::kanji::format_card_parts(c, &x.shown, x.total, x.band.as_ref().map(|(b, r)| (b.as_str(), *r)))
+                ),
+                _ => print_outcome(&word, &outcome),
+            }
             Ok(ExitCode::SUCCESS)
         }
         _ => bail!("unknown command {cmd:?}\n{USAGE}"),
@@ -194,6 +245,32 @@ mod tests {
         assert_eq!(resolve_db(None, e("/env.sqlite")).unwrap(), PathBuf::from("/env.sqlite"));
         assert!(format!("{:#}", resolve_db(None, e("")).unwrap_err()).contains("JPDBALT_DB is set but empty"));
         assert!(format!("{:#}", resolve_db(None, None).unwrap_err()).contains("--db is required"));
+    }
+
+    #[test]
+    fn backend_precedence() {
+        let e = |s: &str| Some(OsString::from(s));
+        let url = "http://127.0.0.1:7457";
+        let server = |r: Result<Backend>| match r.unwrap() {
+            Backend::Server(u) => u,
+            Backend::Db(p) => panic!("db {p:?}"),
+        };
+        let db = |r: Result<Backend>| match r.unwrap() {
+            Backend::Db(p) => p,
+            Backend::Server(u) => panic!("server {u}"),
+        };
+        let both = resolve_backend(Some("/a".into()), Some(url.into()), None, None);
+        assert!(format!("{:#}", both.err().unwrap()).contains("mutually exclusive"));
+        // Explicit flags beat both variables, even invalid ones.
+        assert_eq!(server(resolve_backend(None, Some(url.into()), e("ftp://x"), e("/env.db"))), url);
+        assert_eq!(db(resolve_backend(Some("/a".into()), None, e("ftp://x"), e(""))), PathBuf::from("/a"));
+        // Then a non-empty JPDBALT_URL, then JPDBALT_DB.
+        assert_eq!(server(resolve_backend(None, None, e("http://localhost:9/"), e("/env.db"))), "http://localhost:9");
+        assert_eq!(db(resolve_backend(None, None, e(""), e("/env.db"))), PathBuf::from("/env.db"));
+        assert_eq!(db(resolve_backend(None, None, None, e("/env.db"))), PathBuf::from("/env.db"));
+        assert!(resolve_backend(None, None, e("file:///etc/passwd"), e("/env.db")).is_err());
+        assert!(resolve_backend(None, Some("http://u:p@h/".into()), None, None).is_err());
+        assert!(format!("{:#}", resolve_backend(None, None, None, None).err().unwrap()).contains("--db is required"));
     }
 
     #[cfg(unix)]

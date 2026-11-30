@@ -99,22 +99,31 @@ pub fn curl_args(url: &str, out: &Path) -> Vec<std::ffi::OsString> {
     .collect();
     a.push("--max-filesize".into());
     a.push(MAX_BYTES.to_string().into());
-    // Nix builds pin a CA bundle; an explicit CURL_CA_BUNDLE/SSL_CERT_FILE still wins.
-    if let Some(ca) = option_env!("JPDBALT_CA_BUNDLE") {
-        if std::env::var_os("CURL_CA_BUNDLE").is_none() && std::env::var_os("SSL_CERT_FILE").is_none() {
-            a.push("--cacert".into());
-            a.push(ca.into());
-        }
-    }
+    a.extend(ca_args());
     a.push("--output".into());
     a.push(out.into());
     a.push(url.into());
     a
 }
 
+/// The curl executable: the one pinned at build time (Nix), else `curl` on PATH.
+pub fn curl_program() -> &'static str {
+    option_env!("JPDBALT_CURL").unwrap_or("curl")
+}
+
+/// Nix builds pin a CA bundle; an explicit CURL_CA_BUNDLE/SSL_CERT_FILE still wins.
+pub fn ca_args() -> Vec<std::ffi::OsString> {
+    match option_env!("JPDBALT_CA_BUNDLE") {
+        Some(ca) if std::env::var_os("CURL_CA_BUNDLE").is_none() && std::env::var_os("SSL_CERT_FILE").is_none() => {
+            vec!["--cacert".into(), ca.into()]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Downloads `url` into the existing file `out` with curl over HTTPS.
 pub fn curl_download(url: &str, out: &Path) -> Result<()> {
-    let curl = option_env!("JPDBALT_CURL").unwrap_or("curl");
+    let curl = curl_program();
     let status = Command::new(curl)
         .args(curl_args(url, out))
         .stdin(Stdio::null())

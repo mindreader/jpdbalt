@@ -9,6 +9,7 @@ pub mod inflected;
 pub mod kanji;
 pub mod meaning;
 pub mod query;
+pub mod remote;
 pub mod shares;
 pub mod shortlist;
 
