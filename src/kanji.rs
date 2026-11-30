@@ -737,11 +737,12 @@ pub fn format_card_parts(
     band: Option<(&str, i64)>,
 ) -> String {
     let mut s = format!("{}  U+{:04X}", c.ch, c.ch as u32);
+    // Local keywords come from KANJIDIC; a server may also label non-KANJIDIC glyphs.
+    if let Some(k) = &c.keyword {
+        let _ = write!(s, "\n  Keyword (provisional): {k}");
+    }
     match &c.kanjidic {
         Some(kd) => {
-            if let Some(k) = &c.keyword {
-                let _ = write!(s, "\n  Keyword (provisional): {k}");
-            }
             let dash = |v: &str| if v.is_empty() { "-".to_string() } else { v.to_string() };
             let _ = write!(
                 s,

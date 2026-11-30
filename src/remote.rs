@@ -521,6 +521,27 @@ mod tests {
     }
 
     #[test]
+    fn server_keyword_shows_outside_kanjidic() {
+        let card = |keyword: Value| {
+            let r = ok(json!({
+                "kind": "kanji", "character": "\u{2E80}", "in_kanjidic": false, "keyword": keyword,
+                "onyomi": [], "kunyomi": [], "meanings": [], "strokes": null, "grade": null, "jlpt": null,
+                "newspaper_rank": null, "tags": [], "estimated_frequency": null,
+                "reading_mix": {"major": [], "rare": []}, "components": [], "kanji_reading": null,
+                "vocabulary": [], "vocabulary_total": 0, "used_in_kanji": []
+            }));
+            let (Outcome::Kanji(c), Some(x)) = (&r.outcome, &r.card) else { panic!() };
+            crate::kanji::format_card_parts(c, &x.shown, x.total, None)
+        };
+        let lines = |t: String| t.lines().take(3).map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            lines(card(json!("SYNTHETIC-LABEL"))),
+            ["\u{2E80}  U+2E80", "  Keyword (provisional): SYNTHETIC-LABEL", "  (not in KANJIDIC)"]
+        );
+        assert_eq!(lines(card(Value::Null))[..2], ["\u{2E80}  U+2E80", "  (not in KANJIDIC)"]);
+    }
+
+    #[test]
     fn shortlist_and_entry_round_trip_to_cli_layout() {
         let r = ok(json!({"kind": "shortlist", "matched_by": "word", "groups": [
             {"pick": 1, "id": {"seq": 1, "spelling": "着く", "reading": "つく"}, "rank": 1030, "gloss": "to arrive at; to reach",

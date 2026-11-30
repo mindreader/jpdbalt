@@ -116,7 +116,7 @@ There is no fallback between them, and `import` is always local.
 
 Limitations:
 
-- **Kanji cards:** the keyword, frequency band and vocabulary rows are the server's own values. As in local lookups, the keyword appears only for characters in KANJIDIC.
+- **Kanji cards:** the keyword, frequency band and vocabulary rows are the server's own values. A server keyword is shown even for characters not in KANJIDIC; local cards only have KANJIDIC keywords.
 - **Shortlists:** rows show the server's finished gloss.
 - **Entry keywords:** `kanji_keywords` from entries is not shown, matching local output.
 - **No-match detection:** exit 1 comes only from the server's `not_found` reply. A wrong URL path (`no such route`) or a response that does not match the v1 shape exits 2.
