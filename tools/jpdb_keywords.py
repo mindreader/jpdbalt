@@ -295,7 +295,7 @@ def tls_context(bundles=CA_BUNDLES):
     raise Fail("tls-no-ca")
 
 
-TRANSIENT = {"network-timeout", "network-reset"}
+TRANSIENT = {"network-timeout", "network-reset", "network-connect-timeout", "network-connect-reset"}
 
 
 def classify_post_connect(e):
@@ -313,6 +313,14 @@ def classify_post_connect(e):
     return "network"
 
 
+def classify_connect(e):
+    if type(e) in (TimeoutError, socket.timeout):
+        return "network-connect-timeout"
+    if type(e) is ConnectionResetError:
+        return "network-connect-reset"
+    return "network-connect"
+
+
 def fetch_page(glyph, cookie, conn_factory=None):
     """One GET to https://jpdb.io/kanji/<glyph>; no redirects, retries or proxies."""
     if conn_factory is None:
@@ -322,13 +330,14 @@ def fetch_page(glyph, cookie, conn_factory=None):
             return http.client.HTTPSConnection(HOST, 443, timeout=TIMEOUT_S, context=ctx)
     conn = conn_factory()
     try:
-        # Explicit connect: TCP + verified TLS handshake. Every failure here, including
-        # timeouts and resets, is fatal.
+        # Explicit connect: TCP + verified TLS handshake. Only an exact TimeoutError /
+        # socket.timeout or ConnectionResetError gets its own (tolerable) code; SSL and
+        # certificate errors, refusal, DNS and anything else are "network-connect".
         try:
             conn.connect()
             peer = conn.sock.getpeercert() if conn.sock is not None else None
-        except (OSError, http.client.HTTPException, ValueError):
-            raise Fail("network-connect") from None
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            raise Fail(classify_connect(e)) from None
         if not peer:
             raise Fail("network-connect")
         conn.auto_open = 0  # never reconnect implicitly for this single request

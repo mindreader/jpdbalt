@@ -988,8 +988,15 @@ class TransientTests(BatchBase):
 
     def test_classification(self):
         cases = [
-            (FakeConn(FakeResp(), connect_exc=TimeoutError()), "network-connect"),
-            (FakeConn(FakeResp(), connect_exc=ConnectionResetError()), "network-connect"),
+            (FakeConn(FakeResp(), connect_exc=TimeoutError()), "network-connect-timeout"),
+            (FakeConn(FakeResp(), connect_exc=jk.socket.timeout()), "network-connect-timeout"),
+            (FakeConn(FakeResp(), connect_exc=ConnectionResetError()), "network-connect-reset"),
+            (FakeConn(FakeResp(), connect_exc=jk.ssl.SSLError()), "network-connect"),
+            (FakeConn(FakeResp(), connect_exc=jk.ssl.SSLEOFError()), "network-connect"),
+            (FakeConn(FakeResp(), connect_exc=jk.ssl.SSLZeroReturnError()), "network-connect"),
+            (FakeConn(FakeResp(), connect_exc=jk.ssl.CertificateError()), "network-connect"),
+            (FakeConn(FakeResp(), connect_exc=ConnectionAbortedError()), "network-connect"),
+            (FakeConn(FakeResp(), connect_exc=OSError()), "network-connect"),
             (FakeConn(FakeResp(), connect_exc=jk.ssl.SSLCertVerificationError()), "network-connect"),
             (FakeConn(FakeResp(), connect_exc=jk.socket.gaierror()), "network-connect"),
             (FakeConn(FakeResp(), connect_exc=ConnectionRefusedError()), "network-connect"),
@@ -1012,7 +1019,9 @@ class TransientTests(BatchBase):
                     jk.fetch_page("待", "sid=x", lambda: conn)
                 self.assertEqual(cm.exception.code, code)
                 self.assertEqual(conn.connects, 1, "no implicit reconnect")
-                if code != "network-connect":
+                if code.startswith("network-connect"):
+                    self.assertEqual(conn.requests, [], "nothing sent when setup failed")
+                else:
                     self.assertEqual(conn.auto_open, 0)
         # Unverified handshake (no peer certificate) is fatal before any request.
         conn = FakeConn(FakeResp())
@@ -1037,6 +1046,25 @@ class TransientTests(BatchBase):
             gap = self.starts[i] - self.starts[i - 1]
             self.assertGreaterEqual(gap, 60 if self.kinds[i - 1] == "response" else 30, (i, gap))
 
+    def test_connect_drops_tolerated_like_post_connect_drops(self):
+        f = self.script(("connect", TimeoutError()), "ok", ("connect", ConnectionResetError()),
+                        ("response", TimeoutError()), "ok")
+        code, out, err = self.tolerant("--limit", "5", factory=f)
+        self.assertEqual(code, 0, err)
+        self.assertIn("attempted=5 succeeded=2 new_differences=2 transient=3", out)
+        s = self.load()
+        self.assertEqual((len(s["attempts"]), s["operations"]["test-op"]["used"]), (3, 5))
+        self.assertEqual([len(c.requests) for c in self.conns], [0, 1, 0, 1, 1], "no send after failed setup")
+        self.assertEqual(len(s["checked"]) + len(s["attempts"]), 5, "5 reservations, 5 distinct glyphs")
+        for i in range(1, len(self.starts)):
+            gap = self.starts[i] - self.starts[i - 1]
+            self.assertGreaterEqual(gap, 60 if self.kinds[i - 1] in ("connect", "response") else 30, (i, gap))
+        # Three setup drops in a row across a segment boundary stop the run.
+        self.conns.clear()
+        f = self.script(("connect", TimeoutError()), ("connect", ConnectionResetError()), ("connect", TimeoutError()), "ok")
+        r = self.tolerant("--limit", "2", "--segments", "3", factory=f)
+        self.assertEqual((r[2], len(self.conns)), ("transient-limit", 3))
+
     def test_three_in_a_row_stops_across_segment_boundary(self):
         f = self.script("ok", ("response", TimeoutError()), ("response", ConnectionResetError()),
                         ("response", TimeoutError()), "ok")
@@ -1049,8 +1077,9 @@ class TransientTests(BatchBase):
         self.assertEqual(len(self.load()["attempts"]), 3)
 
     def test_fatal_cases_stop_immediately_even_when_tolerant(self):
-        for b, code in ((("connect", TimeoutError()), "network-connect"),
-                        (("connect", ConnectionResetError()), "network-connect"),
+        for b, code in ((("connect", ConnectionRefusedError()), "network-connect"),
+                        (("connect", jk.ssl.SSLCertVerificationError()), "network-connect"),
+                        (("connect", jk.ssl.SSLEOFError()), "network-connect"),
                         (("response", jk.http.client.RemoteDisconnected()), "network"),
                         (("response", jk.ssl.SSLError()), "network"),
                         (FakeResp(429), "http-status"),
