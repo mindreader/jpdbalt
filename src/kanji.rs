@@ -242,7 +242,7 @@ fn reading_mix(conn: &Connection, ch: &str) -> Result<Vec<ReadingShare>> {
 }
 
 fn format_reading_mix(mix: &[ReadingShare], s: &mut String) {
-    s.push_str("\n  Reading mix (estimate: JPDB-rank-weighted furigana-aligned dictionary words, not character usage):");
+    s.push_str("\n  Reading mix:");
     if mix.is_empty() {
         s.push_str(" Unknown — no ranked word aligns a reading to it");
         return;
@@ -974,7 +974,7 @@ mod tests {
   On: タイ  Kun: ま.つ -ま.ち
   Meanings: wait; depend on
 
-  Reading mix (estimate: JPDB-rank-weighted furigana-aligned dictionary words, not character usage): Unknown — no ranked word aligns a reading to it
+  Reading mix: Unknown — no ranked word aligns a reading to it
 
 Components (KanjiVG):
   彳

@@ -453,7 +453,7 @@ fn real_archives_import_and_exact_lookup() {
     assert!(mix.ends_with(
         "\n    ~66% ま    e.g. 待つ【まつ】\n    ~32% たい  e.g. 期待【きたい】\n    Rare: まち・まつ・だい"
     ), "{mix}");
-    assert!(card('扌').contains("not character usage): Unknown"));
+    assert!(card('扌').contains("\n  Reading mix: Unknown — "));
 
     // Literal KanjiVG membership of 小: 126 hosts, direct beats nested, ranked first.
     let t = std::time::Instant::now();
