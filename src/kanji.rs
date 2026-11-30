@@ -739,49 +739,27 @@ pub fn format_card_parts(
     let mut s = format!("{}  U+{:04X}", c.ch, c.ch as u32);
     // Local keywords come from KANJIDIC; a server may also label non-KANJIDIC glyphs.
     if let Some(k) = &c.keyword {
-        let _ = write!(s, "\n  Keyword (provisional): {k}");
+        let _ = write!(s, "\n  Keyword: {k}");
     }
+    // Band only; the rank and method are in the README and the API.
+    let _ = write!(s, "\n  Frequency: {}", band.map_or("unknown", |b| b.0));
     match &c.kanjidic {
         Some(kd) => {
             let dash = |v: &str| if v.is_empty() { "-".to_string() } else { v.to_string() };
             let _ = write!(
                 s,
-                "\n  On:  {}\n  Kun: {}\n  Meanings: {}",
+                "\n  On: {}  Kun: {}\n  Meanings: {}",
                 dash(&kd.onyomi),
                 dash(&kd.kunyomi),
                 dash(&kd.meanings.join("; "))
             );
-            let mut facts = Vec::new();
-            if let Some(v) = kd.strokes {
-                facts.push(format!("strokes {v}"));
-            }
-            if let Some(v) = kd.grade {
-                facts.push(format!("grade {v}"));
-            }
-            if let Some(v) = kd.jlpt {
-                facts.push(format!("old JLPT N{v}"));
-            }
-            match kd.freq {
-                Some(v) => facts.push(format!("KANJIDIC newspaper rank {}", crate::group_digits(v))),
-                None => facts.push("no KANJIDIC newspaper rank".into()),
-            }
-            if !kd.tags.is_empty() {
-                facts.push(kd.tags.clone());
-            }
-            let _ = write!(s, "\n  {}", facts.join(" · "));
         }
         None => s.push_str("\n  (not in KANJIDIC)"),
     }
-    // Method and caveats live in the README; the card keeps only band and rank.
-    match band {
-        Some((band, rank)) => {
-            let _ = write!(s, "\n  Estimated frequency: {band} (#{})", crate::group_digits(rank));
-        }
-        None => s.push_str("\n  Estimated frequency: unknown"),
-    }
+    s.push('\n');
     format_reading_mix(&c.reading_mix, &mut s);
 
-    s.push_str("\nComponents (KanjiVG):");
+    s.push_str("\n\nComponents (KanjiVG):");
     if c.components.is_empty() {
         s.push_str(" none recorded");
     }
@@ -795,10 +773,10 @@ pub fn format_card_parts(
     let shown = words.len();
     match &c.kanji_reading {
         Some(kana) => {
-            let _ = write!(s, "\nVocabulary reading {}【{kana}】 by estimated word rank ({shown} of {total}):", c.ch);
+            let _ = write!(s, "\n\nVocabulary reading {}【{kana}】 ({shown} of {total}):", c.ch);
         }
         None => {
-            let _ = write!(s, "\nVocabulary by estimated word rank ({shown} of {total}):");
+            let _ = write!(s, "\n\nVocabulary ({shown} of {total}):");
         }
     }
     // Columns are padded by terminal display width (CJK cells count 2), so the rank
@@ -991,17 +969,18 @@ mod tests {
         let conn = fixture_db();
         let card = lookup(&conn, '待').unwrap().unwrap();
         let expected = "待  U+5F85
-  Keyword (provisional): wait
-  On:  タイ
-  Kun: ま.つ -ま.ち
+  Keyword: wait
+  Frequency: very common
+  On: タイ  Kun: ま.つ -ま.ち
   Meanings: wait; depend on
-  strokes 9 · grade 3 · old JLPT N3 · KANJIDIC newspaper rank 391 · jouyou
-  Estimated frequency: very common (#1)
+
   Reading mix (estimate: JPDB-rank-weighted furigana-aligned dictionary words, not character usage): Unknown — no ranked word aligns a reading to it
+
 Components (KanjiVG):
   彳
   寺  Buddhist temple
-Vocabulary by estimated word rank (4 of 4):
+
+Vocabulary (4 of 4):
   1. 待つ【まつ】        word rank 1 — to wait
   2. 期待【きたい】      word rank 2 — expectation
   3. 招待【しょうたい】  word rank 3
@@ -1027,7 +1006,7 @@ Vocabulary by estimated word rank (4 of 4):
         assert_eq!(words("たい"), ["期待"], "grouped 待遇 and mis-read 招待 (ruby does not round-trip) excluded");
         assert!(words("たいぐう").is_empty());
         let c = card(&conn, '待', Some("ま")).unwrap().unwrap();
-        assert!(format_card(&c).ends_with("Vocabulary reading 待【ま】 by estimated word rank (1 of 1):\n  1. 待つ【まつ】  word rank 1 — to wait"), "{}", format_card(&c));
+        assert!(format_card(&c).ends_with("Vocabulary reading 待【ま】 (1 of 1):\n  1. 待つ【まつ】  word rank 1 — to wait"), "{}", format_card(&c));
         // Unfiltered card shows all four ranked words (待合 is unranked, so 5 groups).
         assert_eq!(card(&conn, '待', None).unwrap().unwrap().vocabulary.len(), 5);
     }
@@ -1050,7 +1029,7 @@ Vocabulary by estimated word rank (4 of 4):
         let card = lookup(&conn, '待').unwrap().unwrap();
         assert!(
             card.ends_with(
-                "Vocabulary by estimated word rank (5 of 5):
+                "Vocabulary (5 of 5):
   1. 待つ【まつ】        word rank 1  — to wait
   2. 期待【きたい】      word rank 2  — expectation
   3. 招待【しょうたい】  word rank 3
@@ -1068,11 +1047,11 @@ Vocabulary by estimated word rank (4 of 4):
         assert!(card.contains("(not in KANJIDIC)"), "{card}");
         assert!(!card.contains("Keyword"), "{card}");
         assert!(
-            card.contains("Components (KanjiVG):\n  日\nVocabulary"),
+            card.contains("Components (KanjiVG):\n  日\n\nVocabulary"),
             "{card}"
         );
         assert!(
-            card.ends_with("Vocabulary by estimated word rank (0 of 0):"),
+            card.ends_with("Vocabulary (0 of 0):"),
             "{card}"
         );
         assert_eq!(lookup(&conn, 'あ').unwrap(), None);
@@ -1110,7 +1089,7 @@ Vocabulary by estimated word rank (4 of 4):
         derive_ranks(&conn);
         let card = lookup(&conn, '待').unwrap().unwrap();
         // Equal scores (待00 and ABC待ち, both rank 1) tie-break by sequence.
-        let table = "Vocabulary by estimated word rank (10 of 11):
+        let table = "Vocabulary (10 of 11):
    1. 待00【x】                    word rank  1
    2. ABC待ち【えーびーしーまち】  word rank  2 — abc wait
    3. 待01【x】                    word rank  3
@@ -1212,15 +1191,15 @@ Vocabulary by estimated word rank (4 of 4):
         import_kanjidic_bank(&conn, &bank).unwrap();
         import_kanjivg(&conn, USED_IN_FIXTURE.as_bytes()).unwrap();
         let card = lookup(&conn, '少').unwrap().unwrap();
-        assert!(card.contains("\n  Keyword (provisional): few\n"), "{card}");
+        assert!(card.contains("\n  Keyword: few\n"), "{card}");
         assert!(
-            card.contains("Components (KanjiVG):\n  小  little\n  丿\nVocabulary"),
+            card.contains("Components (KanjiVG):\n  小  little\n  丿\n\nVocabulary"),
             "{card}"
         );
         // ⺌ has kvg:original="小" but no KANJIDIC row of its own: shown bare.
         let card = lookup(&conn, '光').unwrap().unwrap();
         assert!(
-            card.contains("Components (KanjiVG):\n  ⺌\n  儿\nVocabulary"),
+            card.contains("Components (KanjiVG):\n  ⺌\n  儿\n\nVocabulary"),
             "{card}"
         );
         assert!(!card.contains("little"), "{card}");
@@ -1282,9 +1261,9 @@ Vocabulary by estimated word rank (4 of 4):
         let bank = json!([["人", "ジン", "ひと", "", ["person"], {"freq": "5"}]]);
         import_kanjidic_bank(&conn, &bank).unwrap();
         let card = lookup(&conn, '人').unwrap().unwrap();
-        assert!(card.contains("KANJIDIC newspaper rank 5"), "{card}");
+        assert!(!card.contains("newspaper"), "{card}");
         assert!(
-            card.contains("\n  Estimated frequency: unknown\n"),
+            card.contains("\n  Frequency: unknown\n"),
             "{card}"
         );
     }

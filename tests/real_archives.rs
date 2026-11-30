@@ -441,13 +441,15 @@ fn real_archives_import_and_exact_lookup() {
 
     // Study-frequency proxy: global score ranks and fixed bands.
     let card = |c| jpdbalt::kanji::lookup(&conn, c).unwrap().unwrap();
-    assert!(card('士').contains("\n  Estimated frequency: very common (#326)\n"));
-    assert!(card('侍').contains("\n  Estimated frequency: moderate (#1,622)\n"));
-    assert!(card('侍').contains("KANJIDIC newspaper rank 1,939"));
-    assert!(card('扌').contains("\n  Estimated frequency: unknown\n"));
+    let study = |c| jpdbalt::kanji::card(&conn, c, None).unwrap().unwrap().study_rank;
+    assert_eq!((study('士'), study('侍'), study('扌')), (Some(326), Some(1622), None));
+    assert!(card('士').contains("\n  Frequency: very common\n"));
+    assert!(card('侍').contains("\n  Frequency: moderate\n"));
+    assert!(!card('侍').contains("newspaper"));
+    assert!(card('扌').contains("\n  Frequency: unknown\n"));
     // Reading mix for 待: ま/たい major; まち (raw 1.92%) stays Rare.
     let mix = card('待');
-    let mix = &mix[mix.find("Reading mix").unwrap()..mix.find("\nComponents").unwrap()];
+    let mix = &mix[mix.find("Reading mix").unwrap()..mix.find("\n\nComponents").unwrap()];
     assert!(mix.ends_with(
         "\n    ~66% ま    e.g. 待つ【まつ】\n    ~32% たい  e.g. 期待【きたい】\n    Rare: まち・まつ・だい"
     ), "{mix}");

@@ -515,9 +515,9 @@ mod tests {
         }));
         let (Outcome::Kanji(card), Some(x)) = (&r.outcome, &r.card) else { panic!() };
         let text = crate::kanji::format_card_parts(card, &x.shown, x.total, x.band.as_ref().map(|(b, r)| (b.as_str(), *r)));
-        assert!(text.contains("Keyword (provisional): SYNTHETIC-KEYWORD"), "{text}");
-        assert!(text.contains("Estimated frequency: server-band (#42)"), "{text}");
-        assert!(text.contains("(1 of 321)") && text.contains("~60% じ") && text.contains("Rare: どき"), "{text}");
+        assert!(text.contains("\n  Keyword: SYNTHETIC-KEYWORD\n  Frequency: server-band\n  On: ジ  Kun: とき\n"), "{text}");
+        assert!(!text.contains("#42") && !text.contains("strokes"), "{text}");
+        assert!(text.contains("\n\nVocabulary (1 of 321):") && text.contains("~60% じ") && text.contains("Rare: どき"), "{text}");
     }
 
     #[test]
@@ -533,12 +533,12 @@ mod tests {
             let (Outcome::Kanji(c), Some(x)) = (&r.outcome, &r.card) else { panic!() };
             crate::kanji::format_card_parts(c, &x.shown, x.total, None)
         };
-        let lines = |t: String| t.lines().take(3).map(str::to_string).collect::<Vec<_>>();
+        let lines = |t: String| t.lines().take(4).map(str::to_string).collect::<Vec<_>>();
         assert_eq!(
             lines(card(json!("SYNTHETIC-LABEL"))),
-            ["\u{2E80}  U+2E80", "  Keyword (provisional): SYNTHETIC-LABEL", "  (not in KANJIDIC)"]
+            ["\u{2E80}  U+2E80", "  Keyword: SYNTHETIC-LABEL", "  Frequency: unknown", "  (not in KANJIDIC)"]
         );
-        assert_eq!(lines(card(Value::Null))[..2], ["\u{2E80}  U+2E80", "  (not in KANJIDIC)"]);
+        assert_eq!(lines(card(Value::Null))[..3], ["\u{2E80}  U+2E80", "  Frequency: unknown", "  (not in KANJIDIC)"]);
     }
 
     #[test]

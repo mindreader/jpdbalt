@@ -135,7 +135,7 @@ The offset keeps a single very frequent word from dominating. Every estimate is 
 
 | Estimate | Shown as | Formula |
 |---|---|---|
-| Kanji frequency | `Estimated frequency: <band> (#N)` | score(c) = Σ w(best rank of s) over distinct ranked spellings s containing kanji c. N = position by descending score; bands: 1–500 very common, –1,000 common, –2,000 moderate, –3,000 uncommon, then rare. |
+| Kanji frequency | `Frequency: <band>` (N is the API's `estimated_frequency.rank`) | score(c) = Σ w(best rank of s) over distinct ranked spellings s containing kanji c. N = position by descending score; bands: 1–500 very common, –1,000 common, –2,000 moderate, –3,000 uncommon, then rare. |
 | Reading mix | `~66% ま  e.g. 待つ` | share(c, k) = Σ w(r) over ranked words whose furigana gives c alone the reading k, divided by the same sum over all readings of c. Readings under 2% are listed as Rare. |
 | Spelling share | `侍 61%  サムライ 22% …` | Within one JMdict entry and reading: share(s) = w(r_s) / Σ w(r_t) over the spellings t with an attributable rank. Spellings with no rank are shown as `?`, not counted as zero. |
 | Word rank | `word rank N` (vocabulary lists) | score(entry, reading) = Σ w(r_s) over its attributable spellings; N = position by descending score. Groups without a score come last. |
