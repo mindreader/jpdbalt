@@ -89,14 +89,37 @@ class FakeResp:
         return self.body[:n]
 
 
+class FakeSock:
+    def getpeercert(self):
+        return {"subject": ((("commonName", "jpdb.io"),),)}
+
+
 class FakeConn:
-    def __init__(self, resp):
-        self.resp, self.requests = resp, []
+    """Stand-in for HTTPSConnection. `connect_exc` fails the handshake; `request_exc` /
+    `response_exc` fail after it. A request without a connected socket is an error,
+    like http.client with auto_open=0."""
+
+    def __init__(self, resp, connect_exc=None, request_exc=None, response_exc=None):
+        self.resp, self.requests, self.connects = resp, [], 0
+        self.connect_exc, self.request_exc, self.response_exc = connect_exc, request_exc, response_exc
+        self.sock, self.auto_open = None, 1
+
+    def connect(self):
+        self.connects += 1
+        if self.connect_exc is not None:
+            raise self.connect_exc
+        self.sock = FakeSock()
 
     def request(self, method, path, headers):
+        if self.sock is None:
+            raise AssertionError("implicit reconnect")
         self.requests.append((method, path, dict(headers)))
+        if self.request_exc is not None:
+            raise self.request_exc
 
     def getresponse(self):
+        if self.response_exc is not None:
+            raise self.response_exc
         return self.resp
 
     def close(self):
@@ -928,6 +951,142 @@ class OperationTests(BatchBase):
         self.assertEqual(s["skipped"]["休"]["reason"], "keyword-absent")
         self.assertNotIn("休", s["checked"])
         self.assertNotIn("休", [p["glyph"] for p in jk.plan_batch(s, jk.load_candidates(sqlite3.connect(self.db)), 25)])
+
+
+class TransientTests(BatchBase):
+    """a41 rev 2: only a post-handshake timeout or reset is tolerated."""
+
+    def script(self, *behaviours):
+        """One behaviour per connection: "ok", ("connect", exc), ("response", exc), or a FakeResp."""
+        self.starts, self.kinds = [], []
+        test = self
+        seq = iter(behaviours)
+
+        def factory():
+            b = next(seq)
+            test.starts.append(test.clock.monotonic())
+            test.kinds.append(b if isinstance(b, str) else (b[0] if isinstance(b, tuple) else "resp"))
+
+            class Conn(FakeConn):
+                def request(self, method, path, headers):
+                    super().request(method, path, headers)
+                    if b == "ok":
+                        g = jk.urllib.parse.unquote(path[len("/kanji/"):])
+                        self.resp = FakeResp(body=page(keyword=f"kw-{g}", components=None, glyph=g).encode())
+                    elif isinstance(b, FakeResp):
+                        self.resp = b
+            kw = {}
+            if isinstance(b, tuple):
+                kw = {"connect": {"connect_exc": b[1]}, "response": {"response_exc": b[1]}}[b[0]]
+            c = Conn(None, **kw)
+            test.conns.append(c)
+            return c
+        return factory
+
+    def tolerant(self, *extra, factory):
+        return self.batch("--live", "--capture", str(self.cap), "--tolerate-transient", *extra, factory=factory)
+
+    def test_classification(self):
+        cases = [
+            (FakeConn(FakeResp(), connect_exc=TimeoutError()), "network-connect"),
+            (FakeConn(FakeResp(), connect_exc=ConnectionResetError()), "network-connect"),
+            (FakeConn(FakeResp(), connect_exc=jk.ssl.SSLCertVerificationError()), "network-connect"),
+            (FakeConn(FakeResp(), connect_exc=jk.socket.gaierror()), "network-connect"),
+            (FakeConn(FakeResp(), connect_exc=ConnectionRefusedError()), "network-connect"),
+            (FakeConn(FakeResp(), response_exc=TimeoutError()), "network-timeout"),
+            (FakeConn(FakeResp(), response_exc=jk.socket.timeout()), "network-timeout"),
+            (FakeConn(FakeResp(), request_exc=ConnectionResetError()), "network-reset"),
+            (FakeConn(FakeResp(), response_exc=ConnectionResetError()), "network-reset"),
+            (FakeConn(FakeResp(), response_exc=jk.http.client.RemoteDisconnected()), "network"),
+            (FakeConn(FakeResp(), response_exc=jk.http.client.IncompleteRead(b"")), "network"),
+            (FakeConn(FakeResp(), response_exc=jk.http.client.BadStatusLine("x")), "network"),
+            (FakeConn(FakeResp(), response_exc=jk.ssl.SSLError()), "network"),
+            (FakeConn(FakeResp(), response_exc=jk.ssl.SSLEOFError()), "network"),
+            (FakeConn(FakeResp(), response_exc=BrokenPipeError()), "network"),
+            (FakeConn(FakeResp(), response_exc=ConnectionAbortedError()), "network"),
+            (FakeConn(FakeResp(), response_exc=OSError()), "network"),
+        ]
+        for conn, code in cases:
+            with self.subTest(code=code, exc=type(conn.connect_exc or conn.request_exc or conn.response_exc).__name__):
+                with self.assertRaises(jk.Fail) as cm:
+                    jk.fetch_page("待", "sid=x", lambda: conn)
+                self.assertEqual(cm.exception.code, code)
+                self.assertEqual(conn.connects, 1, "no implicit reconnect")
+                if code != "network-connect":
+                    self.assertEqual(conn.auto_open, 0)
+        # Unverified handshake (no peer certificate) is fatal before any request.
+        conn = FakeConn(FakeResp())
+        conn.connect = lambda: setattr(conn, "sock", type("S", (), {"getpeercert": lambda self: {}})())
+        with self.assertRaises(jk.Fail) as cm:
+            jk.fetch_page("待", "sid=x", lambda: conn)
+        self.assertEqual((cm.exception.code, conn.requests), ("network-connect", []))
+
+    def test_tolerated_drops_spacing_streak_reset_no_repeats(self):
+        f = self.script("ok", ("response", ConnectionResetError()), "ok", ("response", TimeoutError()),
+                        ("response", TimeoutError()), "ok", "ok")
+        code, out, err = self.tolerant("--limit", "7", factory=f)
+        self.assertEqual(code, 0, err)
+        self.assertIn("attempted=7 succeeded=4 new_differences=4 transient=3", out)
+        s = self.load()
+        self.assertEqual(len(s["attempts"]), 3)
+        self.assertEqual(len(s["checked"]), 4)
+        self.assertEqual(s["operations"]["test-op"]["used"], 7)
+        got = self.requested()
+        self.assertEqual(len(got), len(set(got)), "no glyph requested twice")
+        for i in range(1, len(self.starts)):
+            gap = self.starts[i] - self.starts[i - 1]
+            self.assertGreaterEqual(gap, 60 if self.kinds[i - 1] == "response" else 30, (i, gap))
+
+    def test_three_in_a_row_stops_across_segment_boundary(self):
+        f = self.script("ok", ("response", TimeoutError()), ("response", ConnectionResetError()),
+                        ("response", TimeoutError()), "ok")
+        code, out, err = self.tolerant("--limit", "2", "--segments", "3", factory=f)
+        self.assertEqual((code, err), (1, "transient-limit"))
+        self.assertEqual(len(self.conns), 4)
+        self.assertIn("segment 1 attempted=2 succeeded=1 transient=1 streak=1", out)
+        self.assertIn("segment 2 attempted=2 succeeded=0 transient=2 streak=3", out)
+        self.assertNotIn("segment 3", out)
+        self.assertEqual(len(self.load()["attempts"]), 3)
+
+    def test_fatal_cases_stop_immediately_even_when_tolerant(self):
+        for b, code in ((("connect", TimeoutError()), "network-connect"),
+                        (("connect", ConnectionResetError()), "network-connect"),
+                        (("response", jk.http.client.RemoteDisconnected()), "network"),
+                        (("response", jk.ssl.SSLError()), "network"),
+                        (FakeResp(429), "http-status"),
+                        (FakeResp(body=page(nav='<a href="/login">x</a>').encode()), "auth-unproven")):
+            with self.subTest(code=code):
+                self.tearDown()
+                self.setUp()
+                r = self.tolerant("--limit", "5", "--segments", "2", factory=self.script("ok", b, "ok"))
+                self.assertEqual(r[2], code)
+                self.assertEqual(len(self.conns), 2)
+
+    def test_without_tolerance_reset_stops_and_segments_rejected(self):
+        r = self.batch("--live", "--capture", str(self.cap), "--limit", "3",
+                       factory=self.script("ok", ("response", ConnectionResetError()), "ok"))
+        self.assertEqual((r[2], len(self.conns)), ("network-reset", 2))
+        self.conns.clear()
+        r = self.batch("--live", "--capture", str(self.cap), "--segments", "2", factory=self.script("ok"))
+        self.assertEqual((r[2], self.conns), ("segments-need-tolerance", []))
+
+    def test_existing_ledger_cap_and_unresolved_exclusion(self):
+        self.batch("--live", "--capture", str(self.cap), "--limit", "2",
+                   factory=self.script("ok", ("response", ConnectionResetError())))
+        s = self.load()
+        old_unresolved = set(s["attempts"])
+        self.assertEqual(len(old_unresolved), 1)
+        s["operations"]["test-op"]["used"] = 97
+        (self.state / "state.json").write_text(json.dumps(s))
+        self.conns.clear()
+        code, out, err = self.tolerant("--limit", "25", "--segments", "4", factory=self.script("ok", "ok", "ok"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.conns), 3)
+        self.assertIn("budget_used=100 budget_limit=100", out)
+        self.assertTrue(old_unresolved.isdisjoint(self.requested()))
+        self.assertEqual(old_unresolved, set(self.load()["attempts"]))
+        r = self.tolerant("--limit", "25", factory=self.script("ok"))
+        self.assertEqual(r[2], "budget-exhausted")
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ import os
 import re
 import secrets
 import shlex
+import socket
 import sqlite3
 import ssl
 import stat
@@ -294,6 +295,24 @@ def tls_context(bundles=CA_BUNDLES):
     raise Fail("tls-no-ca")
 
 
+TRANSIENT = {"network-timeout", "network-reset"}
+
+
+def classify_post_connect(e):
+    """After a verified handshake only a plain timeout or a plain connection reset is
+    transient. TLS errors, server disconnects without a response, truncation,
+    protocol errors and any other OSError stay fatal ("network")."""
+    if isinstance(e, (ssl.SSLError, ssl.CertificateError)):
+        return "network"
+    if isinstance(e, (http.client.RemoteDisconnected, http.client.IncompleteRead, http.client.HTTPException)):
+        return "network"
+    if type(e) in (TimeoutError, socket.timeout):
+        return "network-timeout"
+    if type(e) is ConnectionResetError:
+        return "network-reset"
+    return "network"
+
+
 def fetch_page(glyph, cookie, conn_factory=None):
     """One GET to https://jpdb.io/kanji/<glyph>; no redirects, retries or proxies."""
     if conn_factory is None:
@@ -303,6 +322,16 @@ def fetch_page(glyph, cookie, conn_factory=None):
             return http.client.HTTPSConnection(HOST, 443, timeout=TIMEOUT_S, context=ctx)
     conn = conn_factory()
     try:
+        # Explicit connect: TCP + verified TLS handshake. Every failure here, including
+        # timeouts and resets, is fatal.
+        try:
+            conn.connect()
+            peer = conn.sock.getpeercert() if conn.sock is not None else None
+        except (OSError, http.client.HTTPException, ValueError):
+            raise Fail("network-connect") from None
+        if not peer:
+            raise Fail("network-connect")
+        conn.auto_open = 0  # never reconnect implicitly for this single request
         conn.request("GET", kanji_path(glyph), headers={
             "Cookie": cookie,
             "User-Agent": "jpdbalt-keywords/1",
@@ -323,8 +352,8 @@ def fetch_page(glyph, cookie, conn_factory=None):
             raise Fail("http-too-large")
     except Fail:
         raise
-    except (OSError, http.client.HTTPException, ValueError):
-        raise Fail("network") from None
+    except Exception as e:  # noqa: BLE001 - classified, details never shown
+        raise Fail(classify_post_connect(e)) from None
     finally:
         conn.close()
     try:
@@ -969,6 +998,8 @@ def export(state_dir):
 BATCH_MAX = 25
 BATCH_DEFAULT = 5
 SPACING_S = 30.0
+DROP_WAIT_S = 60.0
+MAX_TRANSIENT_STREAK = 3
 RARE_EVERY = 5
 RARE_FROM_RANK = 3001  # kanji_freq score_rank of the "rare" band; unranked counts as rare
 
@@ -1058,40 +1089,74 @@ def run_batch(args, state_dir, conn, conn_factory, clock):
     op, op_limit = op_args(args)
     _ignored, sid = load_capture(args.capture, auth_only=True)
     conn_factory = conn_factory or real_transport()
-    stats = {"attempted": 0, "succeeded": 0, "new_differences": 0}
+    tolerate = args.tolerate_transient
+    if not tolerate and args.segments != 1:
+        raise Fail("segments-need-tolerance")
+    if not 1 <= args.segments <= 100:
+        raise Fail("batch-limit")
+    stats = {"attempted": 0, "succeeded": 0, "new_differences": 0, "transient": 0}
     sd = StateDir(state_dir, create=True)
     error = None
     try:
-        sd.lock()  # held for the whole run
+        sd.lock()  # held for the whole run, across segments
         state = load_state(sd)
-        plan = plan_batch(state, cands, min(args.limit, budget_left(state, op, op_limit)))
-        if not plan:
-            raise Fail("budget-exhausted" if budget_left(state, op, op_limit) == 0 else "nothing-to-do")
-        last_mono = None
-        for p in plan:
-            g = p["glyph"]
-            wait_spacing(state, clock, last_mono)
-            state, rid = reserve(sd, state, g, op, op_limit, clock, slot=p["slot"])
-            last_mono = clock.monotonic()
-            stats["attempted"] += 1
-            try:
-                page = fetch_page(g, sid, conn_factory)
-            except Fail as f:
-                error = f
+        if budget_left(state, op, op_limit) == 0:
+            raise Fail("budget-exhausted")
+        last_mono = None    # start of the previous request (>= SPACING_S apart)
+        not_before = None   # >= DROP_WAIT_S after a tolerated drop
+        streak = 0          # consecutive transient failures; reset only by a checkpoint
+        for seg in range(1, args.segments + 1):
+            left = budget_left(state, op, op_limit)
+            plan = plan_batch(state, cands, min(args.limit, left)) if left else []
+            if not plan:
+                if seg == 1:
+                    raise Fail("nothing-to-do")
                 break
-            try:
-                obs = parse_page(page, g)
-            except Fail as f:
-                error = f
-                if f.code in RETAINABLE:
-                    state = retain(sd, state, g, rid, page, args.retain_dir)
-                    print("\n".join(structure_report(page)))
+            seg_stats = {"attempted": 0, "succeeded": 0, "transient": 0}
+            for p in plan:
+                g = p["glyph"]
+                wait_spacing(state, clock, last_mono)
+                if not_before is not None and clock.monotonic() < not_before:
+                    clock.sleep(not_before - clock.monotonic())
+                state, rid = reserve(sd, state, g, op, op_limit, clock, slot=p["slot"])
+                last_mono = clock.monotonic()
+                stats["attempted"] += 1
+                seg_stats["attempted"] += 1
+                try:
+                    page = fetch_page(g, sid, conn_factory)
+                except Fail as f:
+                    if tolerate and f.code in TRANSIENT:
+                        # Reservation stays unresolved and counted; next planned glyph differs.
+                        streak += 1
+                        stats["transient"] += 1
+                        seg_stats["transient"] += 1
+                        if streak >= MAX_TRANSIENT_STREAK:
+                            error = Fail("transient-limit")
+                            break
+                        not_before = clock.monotonic() + DROP_WAIT_S
+                        continue
+                    error = f
+                    break
+                try:
+                    obs = parse_page(page, g)
+                except Fail as f:
+                    error = f
+                    if f.code in RETAINABLE:
+                        state = retain(sd, state, g, rid, page, args.retain_dir)
+                        print("\n".join(structure_report(page)))
+                    break
+                del page
+                r = commit(state_dir, g, obs, conn, sd)
+                state = load_state(sd)
+                streak, not_before = 0, None
+                stats["succeeded"] += 1
+                seg_stats["succeeded"] += 1
+                stats["new_differences"] += r["differences"]
+            if args.segments > 1:
+                print(f"segment {seg} " + " ".join(f"{k}={v}" for k, v in seg_stats.items())
+                      + f" streak={streak} budget_used={state['operations'][op]['used']}", flush=True)
+            if error is not None:
                 break
-            del page
-            r = commit(state_dir, g, obs, conn, sd)
-            state = load_state(sd)
-            stats["succeeded"] += 1
-            stats["new_differences"] += r["differences"]
         stats.update(known_total=len(state["known"]), checked_total=len(state["checked"]),
                      differences_total=len(state["differences"]), unresolved_total=len(state["attempts"]),
                      budget_used=state["operations"][op]["used"], budget_limit=op_limit)
@@ -1313,6 +1378,9 @@ def run(argv, conn_factory=None, clock=None):
     bt.add_argument("--live", action="store_true", help="make the requests (otherwise offline preview)")
     bt.add_argument("--limit", type=int, default=BATCH_DEFAULT, help=f"pages this run (1-{BATCH_MAX})")
     bt.add_argument("--capture", help="auth source (sid only); required with --live")
+    bt.add_argument("--tolerate-transient", action="store_true",
+                    help="continue past a post-handshake timeout/reset (60 s pause, stop on 3 in a row)")
+    bt.add_argument("--segments", type=int, default=1, help="segments of --limit in this one process")
     for p in (bt,):
         p.add_argument("--state-dir", required=True)
         p.add_argument("--db", required=True)
