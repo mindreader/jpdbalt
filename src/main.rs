@@ -1,5 +1,6 @@
 use anyhow::{bail, Result};
 use jpdbalt::query::{self, Mode, Outcome};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -9,12 +10,23 @@ const USAGE: &str = "usage:
   jpdbalt import --sources DIR --db PATH
   jpdbalt lookup --db PATH [--reading READING] [--pick N] [--vocabulary | --meaning] QUERY
   jpdbalt lookup --db PATH --kanji CHARACTER [--kanji-reading KANA]
-  jpdbalt lookup --db PATH --used-in-kanji CHARACTER";
+  jpdbalt lookup --db PATH --used-in-kanji CHARACTER
+--db defaults to $JPDBALT_DB for import and lookup; an explicit --db wins.";
 
 fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
     match args.next() {
         Some(v) => Ok(v),
         None => bail!("{flag} needs a value\n{USAGE}"),
+    }
+}
+
+/// `--db` wins; otherwise a non-empty `JPDBALT_DB`, kept as raw OS bytes.
+fn resolve_db(flag: Option<PathBuf>, env: Option<OsString>) -> Result<PathBuf> {
+    match (flag, env) {
+        (Some(db), _) => Ok(db),
+        (None, Some(env)) if !env.is_empty() => Ok(PathBuf::from(env)),
+        (None, Some(_)) => bail!("JPDBALT_DB is set but empty; set it to the database path or pass --db PATH\n{USAGE}"),
+        (None, None) => bail!("--db is required (or set JPDBALT_DB to the database path)\n{USAGE}"),
     }
 }
 
@@ -50,7 +62,7 @@ fn run() -> Result<ExitCode> {
             _ => bail!("unexpected argument {a}\n{USAGE}"),
         }
     }
-    let Some(db) = db else { bail!("--db is required\n{USAGE}") };
+    let db = resolve_db(db, std::env::var_os("JPDBALT_DB"))?;
     match cmd.as_str() {
         "import" => {
             let Some(sources) = sources else { bail!("--sources is required\n{USAGE}") };
@@ -166,5 +178,29 @@ fn main() -> ExitCode {
             eprintln!("error: {e:#}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_flag_wins_then_env() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let e = |s: &str| Some(OsString::from(s));
+        assert_eq!(resolve_db(p("/flag.sqlite"), e("/env.sqlite")).unwrap(), PathBuf::from("/flag.sqlite"));
+        assert_eq!(resolve_db(p("/flag.sqlite"), e("")).unwrap(), PathBuf::from("/flag.sqlite"));
+        assert_eq!(resolve_db(None, e("/env.sqlite")).unwrap(), PathBuf::from("/env.sqlite"));
+        assert!(format!("{:#}", resolve_db(None, e("")).unwrap_err()).contains("JPDBALT_DB is set but empty"));
+        assert!(format!("{:#}", resolve_db(None, None).unwrap_err()).contains("--db is required"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_path_keeps_non_utf8_bytes() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let raw = OsString::from_vec(b"/tmp/db-\xff.sqlite".to_vec());
+        assert_eq!(resolve_db(None, Some(raw)).unwrap().as_os_str().as_bytes(), b"/tmp/db-\xff.sqlite");
     }
 }

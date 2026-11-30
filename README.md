@@ -60,6 +60,14 @@ db="$HOME/jpdbalt.sqlite"
 
 Without a flag, lookup tries words first: exact spelling or reading, romaji converted to kana, and deinflection. If the whole query misses, it tries the longest leading run of Japanese characters (`行ってしまいましょうか` → `行ってしまいましょう` + `か`) and shows the matched text and remainder. Only when nothing matches does it fall back to a kanji card for a single character, then to English meanings. Exit status is 0 for a result, 1 for no match and 2 for usage or other errors. Matching, grouping and ordering rules are in [docs/lookup.md](docs/lookup.md).
 
+`import` and `lookup` read the path from `JPDBALT_DB` when `--db` is absent; an explicit `--db` always wins, and an empty variable is an error. The server ignores it. On NixOS, for example:
+
+```nix
+environment.variables.JPDBALT_DB = "/home/alice/jpdbalt.sqlite";
+```
+
+The user running `lookup` must be able to read the file and traverse its parent directories. `import` also needs write access to the parent directory, where it stages the build next to the target.
+
 ## JSON API
 
 From the clone root, start the server in one terminal:
