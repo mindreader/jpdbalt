@@ -88,7 +88,7 @@ The server binds only to `127.0.0.1`, answers GET only and returns the same resu
 
 It builds and owns its database in the cache directory. That database is keyed by a hash of the six source archives, the schema version and the server executable. A matching cache is reused. Otherwise the server imports into a staging file, validates it, and atomically replaces the old database. A failed rebuild leaves the previous file in place, and the server does not serve stale data.
 
-Routes, errors and the disabled-by-default NixOS module are documented in [docs/http-usage.md](docs/http-usage.md). The design notes are in [docs/http-design.md](docs/http-design.md).
+Routes, errors and the disabled-by-default NixOS module are documented in [docs/http-usage.md](docs/http-usage.md). The server can also show your own kanji keywords from an optional local store, edited with `jpdbalt keywords`; see [Personal keywords](docs/http-usage.md#personal-keywords). The design notes are in [docs/http-design.md](docs/http-design.md).
 
 ### Lookup through the server
 

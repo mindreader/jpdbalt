@@ -1064,12 +1064,28 @@ def plan_batch(state, cands, limit):
     return plan
 
 
-def batch_preview(state, cands, plan):
-    all_targets = set(cands)
+def candidate_universe(cands):
+    """Candidate glyphs plus their direct components (the preview's glyphs_total)."""
+    out = set(cands)
     for comps, _ in cands.values():
-        all_targets |= set(comps)
+        out |= set(comps)
+    return out
+
+
+def usable_label(v):
+    return isinstance(v, str) and v.strip() != "" and v.strip().casefold() not in ("missing", "???")
+
+
+def usable_count(state, universe):
+    """Universe glyphs whose known JPDB label is usable (non-null, nonblank, not a placeholder)."""
+    return sum(1 for g, v in state["known"].items() if g in universe and usable_label(v["jpdb"]))
+
+
+def batch_preview(state, cands, plan):
+    all_targets = candidate_universe(cands)
     lines = [
-        f"candidates={len(cands)} glyphs_total={len(all_targets)} known={len(state['known'])} "
+        f"candidates={len(cands)} glyphs_total={len(all_targets)} "
+        f"usable={usable_count(state, all_targets)} known={len(state['known'])} "
         f"checked={len(state['checked'])} unresolved={len(state['attempts'])} slots_used={state['progress']['slots']}",
         f"planned={len(plan)} new_glyphs={sum(p['gain'] for p in plan)} rare_slots={sum(p['rare_slot'] for p in plan)}",
     ]
@@ -1103,18 +1119,29 @@ def run_batch(args, state_dir, conn, conn_factory, clock):
         raise Fail("segments-need-tolerance")
     if not 1 <= args.segments <= 100:
         raise Fail("batch-limit")
+    goal = args.goal_usable
+    if goal is not None and goal < 1:
+        raise Fail("goal-invalid")
+    universe = candidate_universe(cands)
     stats = {"attempted": 0, "succeeded": 0, "new_differences": 0, "transient": 0}
     sd = StateDir(state_dir, create=True)
     error = None
+    goal_reached = False
     try:
         sd.lock()  # held for the whole run, across segments
         state = load_state(sd)
-        if budget_left(state, op, op_limit) == 0:
+        # Optional stop goal: usable labels over the candidate universe; checked before
+        # any request and after every committed page.
+        if goal is not None and usable_count(state, universe) >= goal:
+            goal_reached = True
+        elif budget_left(state, op, op_limit) == 0:
             raise Fail("budget-exhausted")
         last_mono = None    # start of the previous request (>= SPACING_S apart)
         not_before = None   # >= DROP_WAIT_S after a tolerated drop
         streak = 0          # consecutive transient failures; reset only by a checkpoint
         for seg in range(1, args.segments + 1):
+            if goal_reached:
+                break
             left = budget_left(state, op, op_limit)
             plan = plan_batch(state, cands, min(args.limit, left)) if left else []
             if not plan:
@@ -1161,6 +1188,9 @@ def run_batch(args, state_dir, conn, conn_factory, clock):
                 stats["succeeded"] += 1
                 seg_stats["succeeded"] += 1
                 stats["new_differences"] += r["differences"]
+                if goal is not None and usable_count(state, universe) >= goal:
+                    goal_reached = True
+                    break
             if args.segments > 1:
                 print(f"segment {seg} " + " ".join(f"{k}={v}" for k, v in seg_stats.items())
                       + f" streak={streak} budget_used={state['operations'][op]['used']}", flush=True)
@@ -1168,7 +1198,9 @@ def run_batch(args, state_dir, conn, conn_factory, clock):
                 break
         stats.update(known_total=len(state["known"]), checked_total=len(state["checked"]),
                      differences_total=len(state["differences"]), unresolved_total=len(state["attempts"]),
-                     budget_used=state["operations"][op]["used"], budget_limit=op_limit)
+                     budget_used=state["operations"].get(op, {}).get("used", 0), budget_limit=op_limit)
+        if goal is not None:
+            stats.update(usable=usable_count(state, universe), goal=goal, goal_reached=goal_reached)
     finally:
         sd.close()
     report(stats)
@@ -1390,6 +1422,7 @@ def run(argv, conn_factory=None, clock=None):
     bt.add_argument("--tolerate-transient", action="store_true",
                     help="continue past a post-handshake timeout/reset (60 s pause, stop on 3 in a row)")
     bt.add_argument("--segments", type=int, default=1, help="segments of --limit in this one process")
+    bt.add_argument("--goal-usable", type=int, help="stop once this many candidate-universe glyphs have usable labels")
     for p in (bt,):
         p.add_argument("--state-dir", required=True)
         p.add_argument("--db", required=True)

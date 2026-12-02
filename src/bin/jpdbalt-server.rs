@@ -8,11 +8,12 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: jpdbalt-server --sources DIR --cache-dir DIR [--port N]";
+const USAGE: &str = "usage: jpdbalt-server --sources DIR --cache-dir DIR [--port N] [--keywords-db PATH]\n\
+--keywords-db: optional personal keyword store, read per response (default CACHE_DIR/keywords.sqlite)";
 const DEFAULT_PORT: u16 = 7457;
 const MAX_HEAD: usize = 8 * 1024;
 const MAX_TARGET: usize = 2048;
@@ -210,22 +211,32 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn execute(call: Call, conn: &Mutex<Connection>) -> Reply {
+fn execute(call: Call, conn: &Mutex<Connection>, keywords: &Path) -> Reply {
     if call == Call::Health {
         return Reply::ok(json!({ "status": "ready" }));
     }
-    let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = &*guard;
     let res = match call {
         Call::Health => unreachable!(),
         Call::Lookup { q, mode, reading, pick, kanji_reading } => {
-            query::lookup_json(&conn, &q, &mode, reading.as_deref(), pick, kanji_reading.as_deref())
+            query::lookup_json(conn, &q, &mode, reading.as_deref(), pick, kanji_reading.as_deref())
         }
         Call::Entry { seq, spelling, reading, vocabulary } => {
-            query::entry_json(&conn, seq, &spelling, &reading, vocabulary)
+            query::entry_json(conn, seq, &spelling, &reading, vocabulary)
         }
     };
+    drop(guard);
     match res {
-        Ok(v) => Reply::ok(v),
+        // Personal labels are read per response, so edits show without a restart; a
+        // present but invalid store fails closed rather than silently falling back.
+        Ok(mut v) => match jpdbalt::keywords::apply(keywords, &mut v) {
+            Ok(()) => Reply::ok(v),
+            Err(e) => {
+                eprintln!("keyword store error: {e:#}");
+                Reply::err(500, "keyword store unavailable")
+            }
+        },
         Err(QueryError::BadRequest(m)) => Reply::err(400, m),
         Err(QueryError::NotFound(m)) => Reply::err(404, m),
         Err(QueryError::Internal(e)) => {
@@ -256,14 +267,14 @@ fn write_reply(w: &mut impl Write, reply: &Reply) -> std::io::Result<()> {
     w.flush()
 }
 
-fn serve_one(mut stream: TcpStream, port: u16, conn: &Mutex<Connection>) {
+fn serve_one(mut stream: TcpStream, port: u16, conn: &Mutex<Connection>, keywords: &Path) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let reply = match read_head(&mut stream, Instant::now() + HEAD_DEADLINE) {
         None => return,
         Some(Err(r)) => r,
         Some(Ok(head)) => match parse_request(&head, port) {
-            Ok(call) => execute(call, conn),
+            Ok(call) => execute(call, conn, keywords),
             Err(r) => r,
         },
     };
@@ -273,12 +284,13 @@ fn serve_one(mut stream: TcpStream, port: u16, conn: &Mutex<Connection>) {
 
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let (mut sources, mut cache_dir, mut port) = (None, None, DEFAULT_PORT);
+    let (mut sources, mut cache_dir, mut port, mut keywords) = (None, None, DEFAULT_PORT, None);
     while let Some(a) = args.next() {
         let mut value = || args.next().with_context(|| format!("{a} needs a value\n{USAGE}"));
         match a.as_str() {
             "--sources" => sources = Some(PathBuf::from(value()?)),
             "--cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
+            "--keywords-db" => keywords = Some(PathBuf::from(value()?)),
             "--port" => match parse_digits::<u16>(&value()?) {
                 Some(p) if p > 0 => port = p,
                 _ => bail!("--port needs a number from 1 to 65535\n{USAGE}"),
@@ -291,19 +303,20 @@ fn run() -> Result<()> {
         }
     }
     let (Some(sources), Some(cache_dir)) = (sources, cache_dir) else { bail!("--sources and --cache-dir are required\n{USAGE}") };
+    let keywords = Arc::new(keywords.unwrap_or_else(|| cache_dir.join(jpdbalt::keywords::DEFAULT_NAME)));
     let cache = jpdbalt::cache::open(&sources, &cache_dir)?;
     let state = if cache.reused { "reused" } else { "rebuilt" };
     let conn = Arc::new(Mutex::new(cache.conn));
     // Fixed IPv4 loopback; there is deliberately no option to bind anything else.
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
         .with_context(|| format!("binding 127.0.0.1:{port}"))?;
-    eprintln!("jpdbalt-server: cache {state}; listening on http://127.0.0.1:{port}");
+    eprintln!("jpdbalt-server: cache {state}; keywords from {}; listening on http://127.0.0.1:{port}", keywords.display());
     let workers: Vec<_> = (0..WORKERS)
         .map(|_| {
-            let (listener, conn) = (listener.try_clone()?, Arc::clone(&conn));
+            let (listener, conn, keywords) = (listener.try_clone()?, Arc::clone(&conn), Arc::clone(&keywords));
             Ok(std::thread::spawn(move || loop {
                 if let Ok((stream, _)) = listener.accept() {
-                    serve_one(stream, port, &conn);
+                    serve_one(stream, port, &conn, &keywords);
                 }
             }))
         })

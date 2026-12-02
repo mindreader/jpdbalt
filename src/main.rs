@@ -11,8 +11,12 @@ const USAGE: &str = "usage:
   jpdbalt lookup (--db PATH | --server URL) [--reading READING] [--pick N] [--vocabulary | --meaning] QUERY
   jpdbalt lookup (--db PATH | --server URL) --kanji CHARACTER [--kanji-reading KANA]
   jpdbalt lookup (--db PATH | --server URL) --used-in-kanji CHARACTER
+  jpdbalt keywords --db STORE (get GLYPH | set GLYPH LABEL | reset GLYPH)
+  jpdbalt keywords --db STORE (seed TSV | backup NEW_PATH)
 import uses --db, else $JPDBALT_DB. lookup uses --db or --server (not both), else a
-non-empty $JPDBALT_URL, else $JPDBALT_DB. --server queries a running jpdbalt-server.";
+non-empty $JPDBALT_URL, else $JPDBALT_DB. --server queries a running jpdbalt-server.
+keywords edits the personal keyword store read by jpdbalt-server (never the lexicon DB);
+seed and backup create a new store and never replace an existing file.";
 
 fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
     match args.next() {
@@ -61,6 +65,9 @@ fn run() -> Result<ExitCode> {
     let cmd = args.next().unwrap_or_default();
     if cmd == "sources" {
         return sources_fetch(args);
+    }
+    if cmd == "keywords" {
+        return keywords(args);
     }
     let (mut sources, mut db, mut reading, mut word, mut pick) = (None, None, None, None, None);
     let mut server = None;
@@ -154,6 +161,36 @@ fn run() -> Result<ExitCode> {
         }
         _ => bail!("unknown command {cmd:?}\n{USAGE}"),
     }
+}
+
+/// Personal keyword store commands; `--db` is always explicit (no `JPDBALT_DB`).
+fn keywords(mut args: impl Iterator<Item = String>) -> Result<ExitCode> {
+    use jpdbalt::keywords as kw;
+    if args.next().as_deref() != Some("--db") {
+        bail!("keywords needs --db STORE first\n{USAGE}");
+    }
+    let store = PathBuf::from(take_value(&mut args, "--db")?);
+    let rest: Vec<String> = args.collect();
+    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+    match rest.as_slice() {
+        ["get", glyph] => match kw::get(&store, glyph)? {
+            Some(label) => println!("{label}"),
+            None => {
+                eprintln!("no personal keyword for {glyph}");
+                return Ok(ExitCode::from(1));
+            }
+        },
+        ["set", glyph, label] => kw::set(&store, glyph, label)?,
+        ["reset", glyph] => {
+            if !kw::reset(&store, glyph)? {
+                eprintln!("no personal keyword for {glyph}; nothing changed");
+            }
+        }
+        ["seed", tsv] => eprintln!("created {} with {} keywords", store.display(), kw::seed(&store, std::path::Path::new(tsv))?),
+        ["backup", dest] => eprintln!("wrote {dest} with {} keywords", kw::backup(&store, std::path::Path::new(dest))?),
+        _ => bail!("unexpected keywords arguments\n{USAGE}"),
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The only networked command: downloads missing pinned archives, verifying all six.
