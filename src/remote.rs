@@ -4,6 +4,8 @@
 //! and with bounded time and response size. Everything the server sends is untrusted:
 //! every string is stripped of terminal controls before it can reach the terminal.
 
+pub mod keywords;
+
 use crate::inflected::Via;
 use crate::kanji::{Component, Host, KanjiCard, KanjiDic, ReadingShare};
 use crate::query::{EntryView, Error, Matches, Mode, Outcome, Prefix, FLAG_MISUSE};
@@ -136,7 +138,7 @@ pub fn curl_args(url: &str) -> Vec<OsString> {
 }
 
 /// Static description of a curl failure; curl's own stderr is never shown.
-fn curl_failure(code: Option<i32>) -> &'static str {
+pub(crate) fn curl_failure(code: Option<i32>) -> &'static str {
     match code {
         Some(6) => "could not resolve the server host",
         Some(7) => "could not connect to the server (is jpdbalt-server running?)",

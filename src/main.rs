@@ -11,12 +11,14 @@ const USAGE: &str = "usage:
   jpdbalt lookup (--db PATH | --server URL) [--reading READING] [--pick N] [--vocabulary | --meaning] QUERY
   jpdbalt lookup (--db PATH | --server URL) --kanji CHARACTER [--kanji-reading KANA]
   jpdbalt lookup (--db PATH | --server URL) --used-in-kanji CHARACTER
-  jpdbalt keywords --db STORE (get GLYPH | set GLYPH LABEL | reset GLYPH)
+  jpdbalt keywords (--db STORE | --server URL) (get GLYPH | set GLYPH LABEL | reset GLYPH)
   jpdbalt keywords --db STORE (seed TSV | backup NEW_PATH)
 import uses --db, else $JPDBALT_DB. lookup uses --db or --server (not both), else a
 non-empty $JPDBALT_URL, else $JPDBALT_DB. --server queries a running jpdbalt-server.
 keywords edits the personal keyword store read by jpdbalt-server (never the lexicon DB);
-seed and backup create a new store and never replace an existing file.";
+seed and backup create a new store and never replace an existing file. keywords uses
+--db or --server (not both), else a non-empty $JPDBALT_URL (never $JPDBALT_DB); remote
+edits need $JPDBALT_KEYWORD_TOKEN_FILE and https:// or http:// to a loopback address.";
 
 fn take_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
     match args.next() {
@@ -163,15 +165,79 @@ fn run() -> Result<ExitCode> {
     }
 }
 
-/// Personal keyword store commands; `--db` is always explicit (no `JPDBALT_DB`).
+enum KeywordBackend {
+    Local(PathBuf),
+    Remote(jpdbalt::remote::keywords::Base),
+}
+
+/// Explicit `--db`/`--server` (mutually exclusive), else a non-empty `JPDBALT_URL`.
+/// `JPDBALT_DB` names the lexicon, never a keyword store, so it is not consulted.
+fn resolve_keyword_backend(
+    db: Option<PathBuf>,
+    server: Option<String>,
+    env_url: Option<OsString>,
+) -> Result<KeywordBackend> {
+    use jpdbalt::remote::keywords::validate_keyword_base;
+    match (db, server, env_url) {
+        (Some(_), Some(_), _) => bail!("--db and --server are mutually exclusive\n{USAGE}"),
+        (Some(db), None, _) => Ok(KeywordBackend::Local(db)),
+        (None, Some(url), _) => Ok(KeywordBackend::Remote(validate_keyword_base(&url)?)),
+        (None, None, Some(env)) if !env.is_empty() => {
+            let url = env.into_string().map_err(|_| anyhow::anyhow!("JPDBALT_URL is not valid UTF-8"))?;
+            Ok(KeywordBackend::Remote(validate_keyword_base(&url)?))
+        }
+        (None, None, _) => bail!("keywords needs --db STORE or --server URL (or a non-empty JPDBALT_URL)\n{USAGE}"),
+    }
+}
+
+/// Personal keyword commands: a local store (`--db`) or a server's `/v1/keywords`.
 fn keywords(mut args: impl Iterator<Item = String>) -> Result<ExitCode> {
     use jpdbalt::keywords as kw;
-    if args.next().as_deref() != Some("--db") {
-        bail!("keywords needs --db STORE first\n{USAGE}");
+    use jpdbalt::remote::keywords::{self as rk, Op};
+    let (mut db, mut server) = (None, None);
+    let mut rest = Vec::new();
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--db" if db.is_none() && rest.is_empty() => db = Some(PathBuf::from(take_value(&mut args, &a)?)),
+            "--server" if server.is_none() && rest.is_empty() => server = Some(take_value(&mut args, &a)?),
+            _ => {
+                rest.push(a);
+                rest.extend(args.by_ref());
+            }
+        }
     }
-    let store = PathBuf::from(take_value(&mut args, "--db")?);
-    let rest: Vec<String> = args.collect();
     let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let backend = resolve_keyword_backend(db, server, std::env::var_os("JPDBALT_URL"))?;
+    let store = match backend {
+        KeywordBackend::Local(store) => store,
+        KeywordBackend::Remote(base) => {
+            let (glyph, op) = match rest.as_slice() {
+                ["get", glyph] => (*glyph, Op::Get),
+                ["set", glyph, label] => (*glyph, Op::Set(label.to_string())),
+                ["reset", glyph] => (*glyph, Op::Reset),
+                ["seed" | "backup", ..] => bail!("seed and backup are local only; use --db STORE\n{USAGE}"),
+                _ => bail!("unexpected keywords arguments\n{USAGE}"),
+            };
+            // Validate arguments before touching the token file.
+            kw::validate_glyph(glyph)?;
+            if let Op::Set(l) = &op {
+                kw::validate_label(l)?;
+            }
+            let token = rk::token_from_env()?;
+            let get = op == Op::Get;
+            let label = rk::call(&base, &token, glyph, op)?;
+            if get {
+                match label {
+                    Some(label) => println!("{label}"),
+                    None => {
+                        eprintln!("no personal keyword for {glyph}");
+                        return Ok(ExitCode::from(1));
+                    }
+                }
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
     match rest.as_slice() {
         ["get", glyph] => match kw::get(&store, glyph)? {
             Some(label) => println!("{label}"),
@@ -308,6 +374,29 @@ mod tests {
         assert!(resolve_backend(None, None, e("file:///etc/passwd"), e("/env.db")).is_err());
         assert!(resolve_backend(None, Some("http://u:p@h/".into()), None, None).is_err());
         assert!(format!("{:#}", resolve_backend(None, None, None, None).err().unwrap()).contains("--db is required"));
+    }
+
+    #[test]
+    fn keyword_backend_precedence() {
+        let e = |s: &str| Some(OsString::from(s));
+        let remote = |r: Result<KeywordBackend>| match r.unwrap() {
+            KeywordBackend::Remote(b) => b.url,
+            KeywordBackend::Local(p) => panic!("local {p:?}"),
+        };
+        let err = |r: Result<KeywordBackend>| format!("{:#}", r.err().unwrap());
+        let url = "http://127.0.0.1:7457";
+        assert!(err(resolve_keyword_backend(Some("/s".into()), Some(url.into()), None)).contains("mutually exclusive"));
+        // Explicit --db is local even with a (bad) JPDBALT_URL; explicit --server beats the env.
+        assert!(matches!(resolve_keyword_backend(Some("/s".into()), None, e("ftp://x")).unwrap(), KeywordBackend::Local(p) if p.as_path() == std::path::Path::new("/s")));
+        assert_eq!(remote(resolve_keyword_backend(None, Some(url.into()), e("https://other"))), url);
+        assert_eq!(remote(resolve_keyword_backend(None, None, e("https://kw.example/"))), "https://kw.example");
+        // No JPDBALT_DB or other fallback.
+        assert!(err(resolve_keyword_backend(None, None, None)).contains("--db STORE or --server URL"));
+        assert!(err(resolve_keyword_backend(None, None, e(""))).contains("--db STORE or --server URL"));
+        for insecure in ["http://localhost:7457", "http://example.com", "https://u:p@h/", "file:///x"] {
+            assert!(resolve_keyword_backend(None, Some(insecure.into()), None).is_err(), "{insecure}");
+            assert!(resolve_keyword_backend(None, None, e(insecure)).is_err(), "{insecure}");
+        }
     }
 
     #[cfg(unix)]

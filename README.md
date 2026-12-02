@@ -121,6 +121,26 @@ Limitations:
 - **Entry keywords:** `kanji_keywords` from entries is not shown, matching local output.
 - **No-match detection:** exit 1 comes only from the server's `not_found` reply. A wrong URL path (`no such route`) or a response that does not match the v1 shape exits 2.
 
+### Editing keywords on a server
+
+A server started with `--keyword-token-file` accepts authenticated keyword edits. The CLI sends them with the same `get`/`set`/`reset` commands as a local store:
+
+```sh
+# One-time: a private random token, shared with the server's token file.
+mkdir -p ~/.config/jpdbalt; (umask 077; head -c 32 /dev/urandom | basenc --base64url -w0 | tr -d = > ~/.config/jpdbalt/keyword-token)
+export JPDBALT_KEYWORD_TOKEN_FILE=~/.config/jpdbalt/keyword-token
+
+./result/bin/jpdbalt keywords --server http://127.0.0.1:7457 set 時 "o'clock"   # silent on success
+./result/bin/jpdbalt keywords --server http://127.0.0.1:7457 get 時             # exit 1 if unset
+JPDBALT_URL=https://jpdbalt.example ./result/bin/jpdbalt keywords reset 時   # idempotent, silent
+```
+
+- **Backend:** `--db STORE` (local, unchanged) or `--server URL`; giving both is an error. Without either, a non-empty `JPDBALT_URL` is used. `JPDBALT_DB` is never a keyword store and is not consulted. `seed` and `backup` are local only.
+- **URLs:** `https://` with normal certificate verification, or `http://` only to a literal loopback address (`127.0.0.1`, `[::1]`; not `localhost`). No user info. Redirects, retries, proxies and `.curlrc` are never used.
+- **Token:** `JPDBALT_KEYWORD_TOKEN_FILE` must name a regular file (not a symlink) with mode 0600 or 0400, holding one base64url token of at least 32 characters and an optional final newline. It is passed to curl on stdin, never on a command line. Use a token generated for this purpose only, not one shared with other services.
+- **Labels:** the glyph and label rules of the local store are checked before anything is sent. The label is sent from a private temporary file that is removed afterwards.
+- **Exit status:** 0 on success (`set` and `reset` print nothing), 1 when `get` finds no label, 2 for usage, token, connection, TLS or HTTP errors. Errors are fixed messages, never server text or curl output.
+
 ## Private keyword comparison
 
 [docs/jpdb-keywords.md](docs/jpdb-keywords.md) describes a private, single-page tool that compares one JPDB kanji page's keywords with KANJIDIC, using your own captured session. Its results stay in a private state directory.

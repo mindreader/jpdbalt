@@ -9,13 +9,14 @@ jpdbalt-server --sources ~/jpdbalt-sources --cache-dir "$HOME/.cache/jpdbalt-ser
 
 `--keywords-db PATH` sets the optional personal keyword store (see [Personal keywords](#personal-keywords)).
 
-Binds `127.0.0.1` only; there is no option to bind anything else. One request per connection, `GET` only, no CORS headers, no UI. `Host` must be `127.0.0.1:PORT` or `localhost:PORT` with the exact bound port (DNS-rebinding guard). The request head is capped at 8 KiB and 32 headers, the target at 2048 bytes, with 5 s I/O timeouts and a 10 s head deadline; request bodies are rejected. Four worker threads share one read-only connection.
+Binds `127.0.0.1` only; there is no option to bind anything else. One request per connection, `GET` only (except the opt-in [keyword editing](#editing-keywords-over-http-opt-in) route), no CORS headers, no UI. `Host` must be `127.0.0.1:PORT` or `localhost:PORT` with the exact bound port (DNS-rebinding guard). The request head is capped at 8 KiB and 32 headers, the target at 2048 bytes, with 5 s I/O timeouts and a 10 s head deadline; request bodies are rejected except on `PUT /v1/keywords`. Four worker threads share one read-only connection.
 
 | Route | Parameters |
 |---|---|
 | `GET /healthz` | none → `{"status":"ready"}` (listens only after the cache DB is open) |
 | `GET /v1/lookup` | `q` (required), `mode` = `auto` (default), `meaning`, `kanji`, `vocabulary` or `used-in-kanji`, `reading`, `pick` (positive integer), `kanji_reading` (only with `mode=kanji`) |
 | `GET /v1/entry` | `seq` (integer), `spelling`, `reading` (all required), `vocabulary` = `true` or `false` |
+| `GET`/`PUT`/`DELETE /v1/keywords` | `glyph` (required); only with `--keyword-token-file`, otherwise 404 ([details](#editing-keywords-over-http-opt-in)) |
 
 Use a dedicated cache directory, not the source directory or the CLI database. At startup the server checks the six source digests, schema, and executable digest. It reuses the matching service-owned cache or validates a fresh import before replacing it. A failed import leaves the previous database in place and does not start serving it. Requests do not write data.
 
@@ -32,7 +33,7 @@ Lookup returns `kind` (`shortlist`, `entry`, `kanji`, or `used_in_kanji`). When 
 
 ## Personal keywords
 
-The server can override kanji keywords with your own labels from a separate, optional SQLite file. It never writes the file, and the file is not part of the lexicon cache, so cache rebuilds leave it alone. By default the server reads `CACHE_DIR/keywords.sqlite`, which is `/var/lib/jpdbalt/keywords.sqlite` under the NixOS module. `--keywords-db PATH` chooses another file. The file may be missing, at the default or an explicit path; then the KANJIDIC keywords are used.
+The server can override kanji keywords with your own labels from a separate, optional SQLite file. Unless [editing is enabled](#editing-keywords-over-http-opt-in), it never writes the file. The file is not part of the lexicon cache, so cache rebuilds leave it alone. By default the server reads `CACHE_DIR/keywords.sqlite`, which is `/var/lib/jpdbalt/keywords.sqlite` under the NixOS module. `--keywords-db PATH` chooses another file. The file may be missing, at the default or an explicit path; then the KANJIDIC keywords are used.
 
 The server reads the file per response, in one short read transaction for all glyphs in that result. An edit, or a store installed after startup, shows on the next request without a restart.
 
@@ -44,9 +45,9 @@ A label replaces the KANJIDIC value for exactly that glyph; there are no variant
 
 `meanings`, search, ranks and `used_in_kanji` meanings are unchanged. Existing API clients, including `jpdbalt lookup --server`, see the labels in these fields without any change on their side.
 
-A store that is present but unreadable, not a v1 keyword store or invalid makes responses that need keywords fail with 500 `keyword store unavailable`. The server never falls back to KANJIDIC silently in that case, and never repairs or recreates the file. There is no HTTP route to change labels.
+A store that is present but unreadable, not a v1 keyword store or invalid makes responses that need keywords fail with 500 `keyword store unavailable`. The server never falls back to KANJIDIC silently in that case, and never repairs or recreates the file. Labels can be changed over HTTP only when [editing is enabled](#editing-keywords-over-http-opt-in).
 
-Edit the store with the local CLI, which is its only regular writer:
+Edit the store with the local CLI. The only other writer is the opt-in HTTP route, which uses the same code:
 
 ```sh
 jpdbalt keywords --db STORE set 時 "o'clock"   # creates STORE if it does not exist
@@ -59,6 +60,93 @@ jpdbalt keywords --db STORE backup NEW_FILE    # consistent copy to a new file
 Glyphs are one Han character or CJK/Kangxi radical. Labels are trimmed, 1–100 characters, without control or bidi characters. Placeholders such as `missing`, `null` or only `?` are refused, and nothing is inferred.
 
 `seed` reads UTF-8 TSV with two columns, `glyph<TAB>label`, and no header. Blank lines are skipped, and duplicates must agree. Any invalid or conflicting line rejects the whole file; errors give line numbers only. Keep private seed files outside the repository and out of command lines.
+
+### Editing keywords over HTTP (opt-in)
+
+`jpdbalt-server --keyword-token-file PATH` enables `/v1/keywords`. Without the flag the route answers 404 to every method, exactly like an unknown route.
+
+**Token file.** The file holds one bearer token: at least 32 base64url characters (`A–Z a–z 0–9 - _`, no padding), optionally followed by one newline. A file that is missing, unreadable, larger than 1 KiB or not exactly that shape stops the server at startup, before the cache is touched; the error never shows the contents. Generate a fresh random token for this purpose only:
+
+```sh
+umask 077
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > ~/.config/jpdbalt/keyword-token   # 43 chars
+```
+
+Keep it mode 0600, readable only by the account running the server and by the trusted client that edits. Use a different random file for any other secret (for example a UI unlock password). Do not put the token on command lines, in URLs, in shell history or in Git.
+
+**Requests.** All three methods take exactly one `glyph` query parameter: one Han character or CJK/Kangxi radical, the same rule as the CLI store. They all return 200 `{"glyph": G, "label": TEXT or null}`.
+
+| Request | Effect |
+|---|---|
+| `GET /v1/keywords?glyph=G` | Returns the stored label for exactly `G`, or `null` (also when there is no store). KANJIDIC values are not returned here. |
+| `PUT /v1/keywords?glyph=G` | Sets the label from the body and returns it trimmed. Creates the store if it is missing. |
+| `DELETE /v1/keywords?glyph=G` | Removes only that label. Repeating it, or deleting with no store, is still 200 and creates nothing. |
+
+Lookups show the change on the next request (the store is read per response).
+
+**Authentication.** Every request needs exactly one `Authorization: Bearer TOKEN` header. Missing, wrong, duplicated or non-Bearer credentials get 401 with `WWW-Authenticate: Bearer`. Tokens are not accepted in cookies or query parameters. The presented token is hashed and compared in constant time.
+
+**Strict framing:**
+
+- The `Host` check runs first, as on every route.
+- Any `Transfer-Encoding` header is rejected with 400, even alongside `Content-Length`.
+- `PUT` needs exactly one `Content-Length` with plain decimal digits, at most 512. It also needs exactly one `Content-Type: text/plain`, optionally with `; charset=utf-8`.
+- The body must be complete within 10 s of the head; a body that completes later is rejected. Each read also has a 5 s timeout, so one stalled read can delay the 400 by up to that much. Body bytes sent in the same packet as the head count towards it.
+- A short body, more bytes than declared, non-UTF-8 text or a label that fails the store rules is 400. Errors never echo the label.
+- `GET` and `DELETE` take no body: anything other than at most one `Content-Length: 0` is 400.
+- Other methods are 405 with `Allow: GET, PUT, DELETE`.
+- Other routes keep their GET-only, bodiless rules.
+
+**Ordering and writes.** The checks run in this order: enabled, method, bearer, framing and glyph, then the body and label. Nothing touches the store until all of them pass. Writes use the same code as `jpdbalt keywords set` and `reset`:
+
+- an existing store is edited in a transaction;
+- a missing store is created by the no-replace publication described under **Safe writes** below.
+
+A present but invalid store, a symlink or a stale sidecar gives 500 `keyword store unavailable` and is left unchanged.
+
+**Logs.** The server never logs tokens, labels or request bodies; store errors are logged with the store path only. Responses carry `Cache-Control: no-store` and no CORS headers.
+
+**Example** (curl reads the header from a private file, so the token stays out of argv):
+
+```sh
+umask 077
+printf 'Authorization: Bearer %s\n' "$(cat ~/.config/jpdbalt/keyword-token)" > "$XDG_RUNTIME_DIR/jpdbalt-auth.h"
+u=http://127.0.0.1:7457/v1/keywords
+curl -q -s -H @"$XDG_RUNTIME_DIR/jpdbalt-auth.h" "$u?glyph=%E6%99%82"
+curl -q -s -H @"$XDG_RUNTIME_DIR/jpdbalt-auth.h" -X PUT -H 'Content-Type: text/plain; charset=utf-8' \
+  --data-binary @label.txt "$u?glyph=%E6%99%82"
+curl -q -s -H @"$XDG_RUNTIME_DIR/jpdbalt-auth.h" -X DELETE "$u?glyph=%E6%99%82"
+rm "$XDG_RUNTIME_DIR/jpdbalt-auth.h"
+```
+
+**Standalone install.** Run the server as its own user, with the cache and store in a 0700 directory owned by that user. Put the 0600 token file somewhere that user can read and no one else can, for example `/etc/jpdbalt/keyword-token`, owned by the service user, with the directory at 0700. Then add `--keyword-token-file` to its command line.
+
+The NixOS module in this repository has no option for this flag, so editing stays disabled unless you override the service. The override below was checked by evaluating the module; it has not been activated anywhere. systemd's `LoadCredential` copies a root-owned 0600 file into the service's private credentials directory at start (`%d`), readable only by the service. The token never enters the Nix store or the unit file:
+
+```nix
+{ config, lib, utils, ... }:
+let cfg = config.services.jpdbalt; in
+{
+  systemd.services.jpdbalt.serviceConfig = {
+    # A string, not a Nix path: a path literal would copy the token into the world-readable store.
+    LoadCredential = [ "keyword-token:/etc/jpdbalt/keyword-token" ];
+    # Repeat the module's ExecStart, then append the flag unescaped:
+    # escapeSystemdExecArgs would turn %d into a literal "%%d".
+    ExecStart = lib.mkForce (utils.escapeSystemdExecArgs [
+      (lib.getExe' cfg.package "jpdbalt-server")
+      "--sources" cfg.sources
+      "--cache-dir" "/var/lib/jpdbalt"
+      "--port" (toString cfg.port)
+    ] + " --keyword-token-file %d/keyword-token");
+  };
+}
+```
+
+Create `/etc/jpdbalt/keyword-token` as root with mode 0600, in a 0700 directory, before switching. A bad or missing token file makes the service fail at start rather than run without editing. The forced `ExecStart` must be kept in sync with the module if the module's arguments change.
+
+The server listens only on loopback, so remote editors must reach it through a trusted local proxy. That proxy keeps the bearer server-side, never sends it to browsers, and uses verified HTTPS unless it runs on the same machine over literal loopback HTTP.
+
+Back up the store with `jpdbalt keywords --db STORE backup NEW_FILE` before bulk edits.
 
 **File format.** The store is a SQLite file with `application_id` 0x4A504B57, `user_version` 1, rollback journal and one table, `keyword(glyph TEXT PRIMARY KEY NOT NULL, label TEXT NOT NULL)`. There is no metadata.
 
