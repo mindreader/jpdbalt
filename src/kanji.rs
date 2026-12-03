@@ -31,7 +31,8 @@ CREATE TABLE kanji (
   freq INTEGER
 ) WITHOUT ROWID;
 -- KanjiVG <g> elements in document order. ord 0 / depth 0 is the root group (the
--- character itself, parent NULL); depth 1 = direct component.
+-- character itself, parent NULL); a component is a named group with no named
+-- ancestor below the root (see `first_named`).
 CREATE TABLE kanjivg_group (
   ch TEXT NOT NULL,
   ord INTEGER NOT NULL,
@@ -516,10 +517,27 @@ fn import_kanjivg(conn: &Connection, input: impl BufRead) -> Result<(u64, u64)> 
 }
 
 struct Group {
+    ord: i64,
+    parent: Option<i64>,
     depth: i64,
     element: Option<String>,
     /// KANJIDIC meanings JSON for exactly `element`; no `kvg:original` fallback.
     meanings: Option<String>,
+}
+
+/// Per group (same order): named, below the root, and with no named ancestor other
+/// than the root. Groups arrive in document order, so parents precede children.
+fn first_named(groups: &[Group]) -> Vec<bool> {
+    let mut covered: std::collections::HashMap<i64, bool> = Default::default();
+    groups
+        .iter()
+        .map(|g| {
+            let named = g.depth > 0 && g.element.is_some();
+            let under_named = g.parent.and_then(|p| covered.get(&p).copied()).unwrap_or(false);
+            covered.insert(g.ord, named || under_named);
+            named && !under_named
+        })
+        .collect()
 }
 
 /// Provisional keyword: the first KANJIDIC meaning of the exact glyph, if any.
@@ -656,15 +674,17 @@ pub fn card(conn: &Connection, ch: char, kanji_reading: Option<&str>) -> Result<
         .optional()?;
     let groups = conn
         .prepare_cached(
-            "SELECT g.depth, g.element, k.meanings
+            "SELECT g.ord, g.parent, g.depth, g.element, k.meanings
              FROM kanjivg_group g LEFT JOIN kanji k ON k.ch = g.element
              WHERE g.ch = ?1 ORDER BY g.ord",
         )?
         .query_map([&key], |r| {
             Ok(Group {
-                depth: r.get(0)?,
-                element: r.get(1)?,
-                meanings: r.get(2)?,
+                ord: r.get(0)?,
+                parent: r.get(1)?,
+                depth: r.get(2)?,
+                element: r.get(3)?,
+                meanings: r.get(4)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -682,11 +702,11 @@ pub fn card(conn: &Connection, ch: char, kanji_reading: Option<&str>) -> Result<
     let study_rank = conn
         .query_row("SELECT score_rank FROM kanji_freq WHERE ch = ?1", [&key], |r| r.get::<_, i64>(0))
         .optional()?;
-    // Only literal immediate children of the root; nested groups and children of
-    // unlabeled immediate groups are deliberately not shown (see --used-in-kanji).
+    // First named group on each branch below the root, in document order; unnamed
+    // wrappers are traversed, groups below a named one are not shown.
     let mut components = Vec::new();
-    for g in groups.iter().filter(|g| g.depth == 1) {
-        let Some(element) = g.element.clone() else { continue };
+    for (g, first) in groups.iter().zip(first_named(&groups)) {
+        let (true, Some(element)) = (first, g.element.clone()) else { continue };
         let meaning = g.meanings.as_deref().map(first_meaning).transpose()?.flatten();
         components.push(Component { element, meaning });
     }
@@ -808,15 +828,27 @@ pub fn format_card_parts(
 }
 
 /// Glyphs whose KanjiVG tree has a non-root group with literal `kvg:element = ?1`
-/// (`kvg:original` aliases ignored), one row per host. direct = some match at depth 1.
+/// (`kvg:original` aliases ignored), one row per host. direct = some occurrence has
+/// no named ancestor below the root (the card's component boundary), else nested.
 /// Ordered by KANJIDIC newspaper rank, unranked last, then code point. The element
-/// filter scans `kanjivg_group` (~49k rows, a few ms); no index is needed.
+/// filter scans `kanjivg_group` (~49k rows, a few ms); ancestor walks use the
+/// (ch, ord) primary key.
 pub const USED_IN_SQL: &str = "
-SELECT g.ch, min(g.depth) = 1, k.meanings, k.freq
-FROM kanjivg_group g LEFT JOIN kanji k ON k.ch = g.ch
-WHERE g.element = ?1 AND g.depth > 0 AND g.ch <> ?1
-GROUP BY g.ch
-ORDER BY k.freq IS NULL, k.freq, g.ch";
+WITH RECURSIVE up(ch, ord, anc) AS (
+  SELECT ch, ord, parent FROM kanjivg_group WHERE element = ?1 AND depth > 0 AND ch <> ?1
+  UNION ALL
+  SELECT u.ch, u.ord, a.parent FROM up u JOIN kanjivg_group a ON a.ch = u.ch AND a.ord = u.anc
+  WHERE a.parent IS NOT NULL
+),
+occ AS (
+  SELECT u.ch, max(a.depth > 0 AND a.element IS NOT NULL) AS nested
+  FROM up u JOIN kanjivg_group a ON a.ch = u.ch AND a.ord = u.anc
+  GROUP BY u.ch, u.ord
+)
+SELECT o.ch, min(o.nested) = 0, k.meanings, k.freq
+FROM occ o LEFT JOIN kanji k ON k.ch = o.ch
+GROUP BY o.ch
+ORDER BY k.freq IS NULL, k.freq, o.ch";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Host {
@@ -1041,13 +1073,13 @@ Vocabulary (4 of 4):
     }
 
     #[test]
-    fn only_labeled_immediate_groups_and_missing_chars() {
+    fn first_named_groups_and_missing_chars() {
         let conn = fixture_db();
         let card = lookup(&conn, '間').unwrap().unwrap();
         assert!(card.contains("(not in KANJIDIC)"), "{card}");
         assert!(!card.contains("Keyword"), "{card}");
         assert!(
-            card.contains("Components (KanjiVG):\n  日\n\nVocabulary"),
+            card.contains("Components (KanjiVG):\n  門\n  日\n\nVocabulary"),
             "{card}"
         );
         assert!(
@@ -1115,8 +1147,8 @@ Vocabulary (4 of 4):
         );
     }
 
-    // Shapes from the real file: 少 direct; 京 under an unlabeled group; 原 under a
-    // labeled CDP group; 光 only via kvg:original; 小 itself as root.
+    // Shapes from the real file: 少 direct; 京 under an unlabeled group (direct); 原
+    // under a labeled CDP group (nested); 光 only via kvg:original; 小 itself as root.
     const USED_IN_FIXTURE: &str = r#"<kanjivg xmlns:kvg='http://kanjivg.tagaini.net'>
 <kanji id="kvg:kanji_05c0f"><g kvg:element="小"><path d="M0,0"/></g></kanji>
 <kanji id="kvg:kanji_05c11"><g kvg:element="少"><g kvg:element="小" kvg:position="top"/><g kvg:element="丿"/></g></kanji>
@@ -1151,7 +1183,7 @@ Vocabulary (4 of 4):
         assert_eq!(
             got,
             [
-                ("京", false, Some(74)),
+                ("京", true, Some(74)),
                 ("原", false, Some(172)),
                 ("歳", true, Some(269)),
                 ("少", true, Some(287)),
@@ -1161,8 +1193,8 @@ Vocabulary (4 of 4):
         );
         assert_eq!(
             format_used_in('小', &hosts),
-            "小 as a KanjiVG component: 6 glyphs (4 direct, 2 nested), by KANJIDIC newspaper rank
-  京  nested  rank 74 — capital
+            "小 as a KanjiVG component: 6 glyphs (5 direct, 1 nested), by KANJIDIC newspaper rank
+  京  direct  rank 74 — capital
   原  nested  rank 172 — meadow
   歳  direct  rank 269 — year-end
   少  direct  rank 287 — few
@@ -1365,5 +1397,33 @@ Vocabulary (4 of 4):
         assert!(keywords(&conn, "空").unwrap().is_empty());
         assert_eq!(card(&conn, '空', None).unwrap().unwrap().keyword, None);
         assert!(keywords(&conn, "ひらがな").unwrap().is_empty());
+    }
+
+    #[test]
+    fn components_are_first_named_per_branch_and_match_reverse_direct() {
+        let conn = Connection::open_in_memory().unwrap();
+        load_lexicon(&conn);
+        conn.execute_batch(SCHEMA).unwrap();
+        import_study_freq(&conn).unwrap();
+        import_reading_mix(&conn, &json!([])).unwrap();
+        // 墾: two unnamed levels over 豸 and 艮 (艮 has a named child 日), then 土.
+        // 待: named 彳 with nested 亻, named 寺 with nested 土 and 寸.
+        let xml = r#"<kanjivg xmlns:kvg='http://kanjivg.tagaini.net'>
+<kanji id="kvg:kanji_058be"><g kvg:element="墾"><g><g><g kvg:element="豸"/><g kvg:element="艮"><g kvg:element="日"/></g></g></g><g kvg:element="土"/></g></kanji>
+<kanji id="kvg:kanji_05f85"><g kvg:element="待"><g kvg:element="彳"><g kvg:element="亻"/></g><g kvg:element="寺"><g kvg:element="土"/><g kvg:element="寸"/></g></g></kanji>
+</kanjivg>"#;
+        import_kanjivg(&conn, xml.as_bytes()).unwrap();
+        let comps = |c: char| -> Vec<String> {
+            card(&conn, c, None).unwrap().unwrap().components.into_iter().map(|x| x.element).collect()
+        };
+        assert_eq!(comps('墾'), ["豸", "艮", "土"]);
+        assert_eq!(comps('待'), ["彳", "寺"]);
+        // Reverse: direct exactly when the element is one of the host's card components.
+        for (el, host, direct) in [('豸', "墾", true), ('日', "墾", false), ('土', "墾", true), ('土', "待", false), ('亻', "待", false)] {
+            let h = used_in(&conn, el).unwrap();
+            let h = h.iter().find(|h| h.ch == host).unwrap_or_else(|| panic!("{el} in {host}"));
+            assert_eq!(h.direct, direct, "{el} in {host}");
+            assert_eq!(comps(host.chars().next().unwrap()).contains(&el.to_string()), direct);
+        }
     }
 }

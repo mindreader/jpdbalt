@@ -456,6 +456,7 @@ fn real_archives_import_and_exact_lookup() {
     assert!(card('扌').contains("\n  Reading mix: Unknown — "));
 
     // Literal KanjiVG membership of 小: 126 hosts, direct beats nested, ranked first.
+    // direct = first named group on its branch, the same boundary as card components.
     let t = std::time::Instant::now();
     let hosts = jpdbalt::kanji::used_in(&conn, '小').unwrap();
     eprintln!("used_in 小: {:?}", t.elapsed());
@@ -463,11 +464,20 @@ fn real_archives_import_and_exact_lookup() {
     let kind = |c: &str| hosts.iter().find(|h| h.ch == c).map(|h| (h.direct, h.freq));
     assert_eq!(kind("少"), Some((true, Some(287))));
     assert_eq!(kind("歳"), Some((true, Some(269))));
-    assert_eq!(kind("京"), Some((false, Some(74))));
+    assert_eq!(kind("京"), Some((true, Some(74))), "under an unnamed wrapper");
     assert_eq!(kind("原"), Some((false, Some(172))));
     assert_eq!((kind("小"), kind("光")), (None, None), "no self, no kvg:original alias");
     let direct: Vec<_> = hosts.iter().filter(|h| h.direct).map(|h| h.ch.as_str()).collect();
-    assert_eq!(direct.len(), 6, "{direct:?}");
+    assert_eq!(direct.len(), 13, "{direct:?}");
+    for h in &hosts {
+        let c = jpdbalt::kanji::card(&conn, h.ch.chars().next().unwrap(), None).unwrap().unwrap();
+        assert_eq!(c.components.iter().any(|x| x.element == "小"), h.direct, "{}", h.ch);
+    }
+    let comps = |c: char| -> Vec<String> {
+        jpdbalt::kanji::card(&conn, c, None).unwrap().unwrap().components.into_iter().map(|x| x.element).collect()
+    };
+    assert_eq!(comps('墾'), ["豸", "艮", "土"]);
+    assert_eq!(comps('待'), ["彳", "寺"]);
     assert_eq!(hosts.iter().filter(|h| h.freq.is_some()).count(), 51);
     let key: Vec<_> = hosts.iter().map(|h| (h.freq.is_none(), h.freq, h.ch.clone())).collect();
     assert!(key.windows(2).all(|w| w[0] < w[1]), "rank order, unranked last");
