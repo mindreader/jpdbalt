@@ -401,6 +401,8 @@ fn kanji(v: &Value) -> Result<(Outcome, CardExtras)> {
         components,
         kanji_reading: opt_string(v, "kanji_reading")?,
         vocabulary: shown.clone(),
+        // The JSON does not say whether the glyph has its own drawing.
+        component_of: None,
     };
     Ok((Outcome::Kanji(Box::new(card)), CardExtras { shown, total, band }))
 }

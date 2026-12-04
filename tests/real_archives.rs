@@ -478,6 +478,15 @@ fn real_archives_import_and_exact_lookup() {
     };
     assert_eq!(comps('墾'), ["豸", "艮", "土"]);
     assert_eq!(comps('待'), ["彳", "寺"]);
+    // 堇: a literal component of 饉 etc. with no KANJIDIC entry or drawing of its own.
+    assert!(comps('饉').contains(&"堇".to_string()));
+    let kin = jpdbalt::kanji::card(&conn, '堇', None).unwrap().unwrap();
+    let kin_hosts: Vec<_> = kin.component_of.as_ref().unwrap().iter().map(|h| h.ch.as_str()).collect();
+    assert_eq!(kin_hosts, ["謹", "槿", "瑾", "覲", "饉"]);
+    assert!(kin.kanjidic.is_none() && kin.keyword.is_none());
+    let kj = lj("堇", "kanji", None, None, None).unwrap();
+    assert_eq!(kj["used_in_kanji"].as_array().unwrap().len(), 5);
+    assert_eq!(jpdbalt::kanji::card(&conn, '吅', None).unwrap(), None, "kvg:original alias only");
     assert_eq!(hosts.iter().filter(|h| h.freq.is_some()).count(), 51);
     let key: Vec<_> = hosts.iter().map(|h| (h.freq.is_none(), h.freq, h.ch.clone())).collect();
     assert!(key.windows(2).all(|w| w[0] < w[1]), "rank order, unranked last");

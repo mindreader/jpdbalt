@@ -633,6 +633,10 @@ pub struct KanjiCard {
     pub kanji_reading: Option<String>,
     /// All matching vocabulary groups, by estimated word rank.
     pub vocabulary: Vec<crate::shares::GroupWord>,
+    /// Some only on a component-only card: the glyph has neither a KANJIDIC entry nor
+    /// its own KanjiVG drawing but is a literal named component of other glyphs
+    /// (e.g. 堇). Lists those hosts, as `--used-in-kanji` does.
+    pub component_of: Option<Vec<Host>>,
 }
 
 impl KanjiCard {
@@ -688,7 +692,14 @@ pub fn card(conn: &Connection, ch: char, kanji_reading: Option<&str>) -> Result<
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if kd.is_none() && groups.is_empty() {
+    // Without KANJIDIC or a drawing, only a literal `kvg:element` (never a
+    // `kvg:original` alias) in another glyph makes the character card-worthy.
+    let component_only = kd.is_none() && groups.is_empty();
+    if component_only
+        && !conn
+            .prepare_cached("SELECT 1 FROM kanjivg_group WHERE element = ?1 AND depth > 0 AND ch <> ?1")?
+            .exists([&key])?
+    {
         return Ok(None);
     }
     let (kanjidic, keyword) = match kd {
@@ -740,6 +751,7 @@ pub fn card(conn: &Connection, ch: char, kanji_reading: Option<&str>) -> Result<
         components,
         kanji_reading: kanji_reading.map(str::to_string),
         vocabulary,
+        component_of: if component_only { Some(used_in(conn, ch)?) } else { None },
     }))
 }
 
@@ -787,6 +799,12 @@ pub fn format_card_parts(
         let _ = write!(s, "\n  {}", comp.element);
         if let Some(m) = &comp.meaning {
             let _ = write!(s, "  {m}");
+        }
+    }
+    if let Some(hosts) = &c.component_of {
+        let _ = write!(s, "\n\nComponent of (no KanjiVG drawing of its own): {} glyphs", hosts.len());
+        for h in hosts {
+            s.push_str(&host_row(h));
         }
     }
 
@@ -895,19 +913,16 @@ pub fn format_used_in(ch: char, hosts: &[Host]) -> String {
         hosts.len() - direct
     );
     for h in hosts {
-        let rank = h.freq.map_or("unranked".to_string(), |f| {
-            format!("rank {}", crate::group_digits(f))
-        });
-        let kind = if h.direct { "direct" } else { "nested" };
-        let _ = write!(s, "\n  {}  {kind}  {rank}", h.ch);
-        match &h.meaning {
-            Some(m) => {
-                let _ = write!(s, " — {m}");
-            }
-            None => s.push_str(" — (not in KANJIDIC)"),
-        }
+        s.push_str(&host_row(h));
     }
     s
+}
+
+fn host_row(h: &Host) -> String {
+    let rank = h.freq.map_or("unranked".to_string(), |f| format!("rank {}", crate::group_digits(f)));
+    let kind = if h.direct { "direct" } else { "nested" };
+    let meaning = h.meaning.as_deref().unwrap_or("(not in KANJIDIC)");
+    format!("\n  {}  {kind}  {rank} — {meaning}", h.ch)
 }
 
 #[cfg(test)]
@@ -1425,5 +1440,48 @@ Vocabulary (4 of 4):
             assert_eq!(h.direct, direct, "{el} in {host}");
             assert_eq!(comps(host.chars().next().unwrap()).contains(&el.to_string()), direct);
         }
+    }
+
+    #[test]
+    fn component_only_glyph_gets_minimal_card() {
+        let conn = Connection::open_in_memory().unwrap();
+        load_lexicon(&conn);
+        conn.execute_batch(SCHEMA).unwrap();
+        import_study_freq(&conn).unwrap();
+        import_reading_mix(&conn, &json!([])).unwrap();
+        import_kanjidic_bank(&conn, &json!([["謹", "キン", "つつし.む", "", ["discreet"], {"freq": "2068"}]])).unwrap();
+        // 堇: literal component only. 吅: only a kvg:original alias. 言: own drawing.
+        let xml = r#"<kanjivg xmlns:kvg='http://kanjivg.tagaini.net'>
+<kanji id="kvg:kanji_08b39"><g kvg:element="謹"><g kvg:element="言"/><g kvg:element="堇"/></g></kanji>
+<kanji id="kvg:kanji_09949"><g kvg:element="饉"><g><g kvg:element="⻞" kvg:original="吅"/></g><g kvg:element="堇"/></g></kanji>
+<kanji id="kvg:kanji_08a00"><g kvg:element="言"><path d="M0,0"/></g></kanji>
+</kanjivg>"#;
+        import_kanjivg(&conn, xml.as_bytes()).unwrap();
+        let c = card(&conn, '堇', None).unwrap().unwrap();
+        assert!(c.kanjidic.is_none() && c.keyword.is_none() && c.components.is_empty() && c.reading_mix.is_empty());
+        let hosts: Vec<_> = c.component_of.as_ref().unwrap().iter().map(|h| (h.ch.as_str(), h.direct)).collect();
+        assert_eq!(hosts, [("謹", true), ("饉", true)]);
+        let text = format_card(&c);
+        assert!(text.starts_with("堇  U+5807\n  Frequency: unknown\n  (not in KANJIDIC)\n"), "{text}");
+        assert!(text.contains("Components (KanjiVG): none recorded\n\nComponent of (no KanjiVG drawing of its own): 2 glyphs\n  謹  direct  rank 2,068 — discreet\n  饉  direct  unranked — (not in KANJIDIC)\n\nVocabulary (0 of 0):"), "{text}");
+        assert!(!text.contains("Keyword") && !text.contains("Meanings"), "{text}");
+        // Alias-only and unattested glyphs stay unknown; glyphs with a drawing keep the old card.
+        assert_eq!(card(&conn, '吅', None).unwrap(), None);
+        assert_eq!(card(&conn, '堽', None).unwrap(), None);
+        assert_eq!(card(&conn, '言', None).unwrap().unwrap().component_of, None);
+        assert_eq!(card(&conn, '謹', None).unwrap().unwrap().component_of, None);
+
+        // API: the normal kanji shape; the exact-glyph keyword overlay applies as usual.
+        let mut v = crate::query::lookup_json(&conn, "堇", "kanji", None, None, None).unwrap();
+        assert_eq!((v["kind"].as_str(), v["in_kanjidic"].as_bool(), v["keyword"].is_null()), (Some("kanji"), Some(false), true));
+        assert_eq!(v["used_in_kanji"].as_array().unwrap().len(), 2);
+        assert_eq!(crate::query::lookup_json(&conn, "堇", "auto", None, None, None).unwrap(), v);
+        let dir = std::env::temp_dir().join(format!("jpdbalt-a55-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join(crate::keywords::DEFAULT_NAME);
+        crate::keywords::set(&store, "堇", "clay").unwrap();
+        crate::keywords::apply(&store, &mut v).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(v["keyword"], "clay");
     }
 }
