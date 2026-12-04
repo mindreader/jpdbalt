@@ -356,8 +356,35 @@ mod tests {
         }
     }
 
+    const LOCKED: &str = "is locked by another process";
+
+    /// `open`, waiting out transient lock contention. A child spawned by a concurrent
+    /// test (curl, `true`) shares every open file description from fork until exec
+    /// closes CLOEXEC fds, so a lock this process just released can briefly still be
+    /// held. Only that error is retried; every other outcome is returned as is.
+    fn open_settled(src: &Path, cache: &Path) -> Result<Cache> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match open(src, cache) {
+                Err(e) if format!("{e:#}").contains(LOCKED) && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                r => return r,
+            }
+        }
+    }
+
     fn err(src: &Path, cache: &Path) -> String {
-        format!("{:#}", open(src, cache).err().expect("open must fail"))
+        match open_settled(src, cache) {
+            Ok(c) => panic!("open of {} unexpectedly succeeded (reused: {})", cache.display(), c.reused),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    #[track_caller]
+    fn assert_err(src: &Path, cache: &Path, want: &str) {
+        let e = err(src, cache);
+        assert!(e.contains(want), "expected an error containing {want:?}, got: {e}");
     }
 
     #[test]
@@ -369,11 +396,11 @@ mod tests {
         // A valid native CLI DB (correct schema, matching fingerprint even) is not ours.
         native_db(&dest, &[(FINGERPRINT_KEY, &expected_fp(&src))]);
         let before = snapshot(&cache);
-        assert!(err(&src, &cache).contains("no ownership marker"));
+        assert_err(&src, &cache, "no ownership marker");
         assert_eq!(snapshot(&cache), before);
         fs::remove_file(&dest).unwrap();
         fs::write(&dest, b"not sqlite").unwrap();
-        assert!(err(&src, &cache).contains("not a jpdbalt-server cache"));
+        assert_err(&src, &cache, "not a jpdbalt-server cache");
         assert_eq!(fs::read(&dest).unwrap(), b"not sqlite");
         no_staging(&cache);
         fs::remove_dir_all(&d).unwrap();
@@ -387,11 +414,11 @@ mod tests {
         let target = d.join("elsewhere.sqlite");
         native_db(&target, &[(OWNER_KEY, OWNER_VALUE)]);
         symlink(&target, cache.join(DB_NAME)).unwrap();
-        assert!(err(&src, &cache).contains("symlink"));
+        assert_err(&src, &cache, "symlink");
         assert!(fs::symlink_metadata(cache.join(DB_NAME)).unwrap().file_type().is_symlink());
         fs::remove_file(cache.join(DB_NAME)).unwrap();
         fs::create_dir(cache.join(DB_NAME)).unwrap();
-        assert!(err(&src, &cache).contains("not a regular file"));
+        assert_err(&src, &cache, "not a regular file");
         no_staging(&cache);
         fs::remove_dir_all(&d).unwrap();
     }
@@ -407,7 +434,7 @@ mod tests {
             let side = cache.join(format!("{DB_NAME}{s}"));
             fs::write(&side, b"sidecar").unwrap();
             let before = snapshot(&cache);
-            assert!(err(&src, &cache).contains("refusing to touch"), "{s}");
+            assert_err(&src, &cache, "refusing to touch");
             assert_eq!(snapshot(&cache), before, "{s}");
             fs::remove_file(&side).unwrap();
         }
@@ -420,8 +447,8 @@ mod tests {
         let src = d.join("src");
         fake_sources(&src);
         symlink(&src, d.join("alias")).unwrap();
-        assert!(err(&src, &d.join("alias")).contains("is the source directory"));
-        assert!(err(&src, &src).contains("is the source directory"));
+        assert_err(&src, &d.join("alias"), "is the source directory");
+        assert_err(&src, &src, "is the source directory");
         assert!(!src.join(LOCK_NAME).exists() && !src.join(DB_NAME).exists());
         fs::remove_dir_all(&d).unwrap();
     }
@@ -434,16 +461,42 @@ mod tests {
         let dest = cache.join(DB_NAME);
         native_db(&dest, &[(OWNER_KEY, OWNER_VALUE), (FINGERPRINT_KEY, &expected_fp(&src))]);
         let (ino, bytes) = (fs::metadata(&dest).unwrap().ino(), fs::read(&dest).unwrap());
-        let c = open(&src, &cache).unwrap();
+        let c = open_settled(&src, &cache).unwrap();
         assert!(c.reused);
         assert!(c.conn.execute("DELETE FROM meta", []).is_err(), "serving connection must be read-only");
-        assert!(err(&src, &cache).contains("locked by another process"));
+        let e = format!("{:#}", open(&src, &cache).err().expect("a second open must fail while the first Cache lives"));
+        assert!(e.contains(LOCKED), "expected the lock error, got: {e}");
         drop(c);
-        let c = open(&src, &cache).unwrap();
+        let c = open_settled(&src, &cache).unwrap();
         assert!(c.reused);
         drop(c);
         assert_eq!(fs::metadata(&dest).unwrap().ino(), ino);
         assert_eq!(fs::read(&dest).unwrap(), bytes);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Regression for the flaky refusal tests: the lock stays held while any copy of
+    /// its open file description lives, as one does in a child mid-spawn. A plain
+    /// reopen then reports the lock; `open_settled` waits for the holder to go away.
+    #[test]
+    fn lock_outlives_cache_while_description_is_shared() {
+        let d = scratch("shared-lock");
+        let (src, cache) = (d.join("src"), d.join("cache"));
+        fake_sources(&src);
+        native_db(&cache.join(DB_NAME), &[(OWNER_KEY, OWNER_VALUE), (FINGERPRINT_KEY, &expected_fp(&src))]);
+        let c = open_settled(&src, &cache).unwrap();
+        let inherited = c._lock.try_clone().unwrap();
+        drop(c);
+        let e = format!("{:#}", open(&src, &cache).err().expect("lock must survive via the shared description"));
+        assert!(e.contains(LOCKED), "expected the lock error, got: {e}");
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(inherited);
+        });
+        let c = open_settled(&src, &cache).unwrap();
+        assert!(c.reused);
+        holder.join().unwrap();
+        drop(c);
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -455,11 +508,11 @@ mod tests {
         native_db(&cache.join(DB_NAME), &[(OWNER_KEY, OWNER_VALUE), (FINGERPRINT_KEY, "old")]);
         fs::write(cache.join("unrelated-marker"), b"keep").unwrap();
         let before = snapshot(&cache);
-        assert!(err(&src, &cache).contains("building cache candidate"));
+        assert_err(&src, &cache, "building cache candidate");
         assert_eq!(snapshot(&cache), before);
         // Missing sources fail before any staging is created.
         fs::remove_file(src.join(KANJIVG_GZ)).unwrap();
-        assert!(err(&src, &cache).contains("reading source"));
+        assert_err(&src, &cache, "reading source");
         assert_eq!(snapshot(&cache), before);
         fs::remove_dir_all(&d).unwrap();
     }
@@ -479,13 +532,13 @@ mod tests {
         fs::write(cache.join("unrelated-marker"), b"keep").unwrap();
         let dest = cache.join(DB_NAME);
 
-        let c = open(&src, &cache).unwrap();
+        let c = open_settled(&src, &cache).unwrap();
         assert!(!c.reused);
         assert_eq!(crate::lookup(&c.conn, "小学校", Some("しょうがっこう")).unwrap()[0].seq, 1347870);
         drop(c);
         let ino = fs::metadata(&dest).unwrap().ino();
 
-        let c = open(&src, &cache).unwrap();
+        let c = open_settled(&src, &cache).unwrap();
         assert!(c.reused, "no-op restart must reuse");
         drop(c);
         assert_eq!(fs::metadata(&dest).unwrap().ino(), ino);
@@ -501,7 +554,7 @@ mod tests {
         std::io::Write::write_all(&mut gz, &xml).unwrap();
         fs::remove_file(src.join(KANJIVG_GZ)).unwrap();
         fs::write(src.join(KANJIVG_GZ), gz.finish().unwrap()).unwrap();
-        let c = open(&src, &cache).unwrap();
+        let c = open_settled(&src, &cache).unwrap();
         assert!(!c.reused, "changed source must invalidate");
         let fp = c.fingerprint.clone();
         drop(c);
@@ -512,7 +565,7 @@ mod tests {
         // Invalid bytes: rebuild fails, prior DB and unrelated marker stay put.
         let good = fs::read(&dest).unwrap();
         fs::write(src.join(KANJIVG_GZ), b"corrupt").unwrap();
-        assert!(err(&src, &cache).contains("building cache candidate"));
+        assert_err(&src, &cache, "building cache candidate");
         assert_eq!(fs::metadata(&dest).unwrap().ino(), ino2);
         assert_eq!(fs::read(&dest).unwrap(), good);
         assert_eq!(fs::read(cache.join("unrelated-marker")).unwrap(), b"keep");
