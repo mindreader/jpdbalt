@@ -375,18 +375,11 @@ fn host_json(h: &Host) -> Value {
     json!({"character": h.ch, "direct": h.direct, "meaning": h.meaning, "newspaper_rank": h.freq})
 }
 
-/// Reverse-component hosts that can open a card: single Han glyphs only (KanjiVG
-/// hosts always have a drawing, so each is card evidence). Order as `used_in`.
-fn navigable_hosts(conn: &Connection, ch: char) -> Result<Vec<Host>, Error> {
-    let mut hosts = crate::kanji::used_in(conn, ch)?;
-    hosts.retain(|h| {
-        let mut it = h.ch.chars();
-        matches!((it.next(), it.next()), (Some(c), None) if crate::kanji::is_han(c))
-    });
-    Ok(hosts)
-}
-
 fn kanji_json(conn: &Connection, c: &KanjiCard) -> Result<Value, Error> {
+    let hosts = match &c.component_of {
+        Some(h) => h.clone(),
+        None => crate::kanji::navigable_hosts(conn, c.ch)?,
+    };
     let kd = c.kanjidic.as_ref();
     let split = |s: Option<&String>| s.map_or(Vec::new(), |s| s.split_whitespace().map(str::to_string).collect::<Vec<_>>());
     let major: Vec<Value> = c
@@ -399,7 +392,7 @@ fn kanji_json(conn: &Connection, c: &KanjiCard) -> Result<Value, Error> {
         })
         .collect();
     let rare: Vec<&str> = c.reading_mix.iter().filter(|r| !r.is_major()).map(|r| r.kana.as_str()).collect();
-    Ok(json!({
+    let mut out = json!({
         "kind": "kanji",
         "character": c.ch.to_string(),
         "codepoint": format!("U+{:04X}", c.ch as u32),
@@ -419,8 +412,13 @@ fn kanji_json(conn: &Connection, c: &KanjiCard) -> Result<Value, Error> {
         "kanji_reading": c.kanji_reading,
         "vocabulary": c.shown_vocabulary().iter().map(vocab_json).collect::<Vec<_>>(),
         "vocabulary_total": c.vocabulary.len(),
-        "used_in_kanji": navigable_hosts(conn, c.ch)?.iter().map(host_json).collect::<Vec<_>>(),
-    }))
+        "used_in_kanji": hosts.iter().map(host_json).collect::<Vec<_>>(),
+    });
+    // Present only on fallback cards, so older clients and servers are unaffected.
+    if c.component_of.is_some() {
+        out["component_only"] = Value::Bool(true);
+    }
+    Ok(out)
 }
 
 fn used_in_json(ch: char, hosts: &[Host]) -> Value {

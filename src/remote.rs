@@ -401,15 +401,19 @@ fn kanji(v: &Value) -> Result<(Outcome, CardExtras)> {
         components,
         kanji_reading: opt_string(v, "kanji_reading")?,
         vocabulary: shown.clone(),
-        // The JSON does not say whether the glyph has its own drawing.
-        component_of: None,
+        // Only fallback cards carry the marker; servers without it show no section.
+        component_of: match v.get("component_only") {
+            None => None,
+            Some(Value::Bool(true)) => Some(hosts(v, "used_in_kanji")?),
+            Some(_) => bail!("component_only must be true when present"),
+        },
     };
     Ok((Outcome::Kanji(Box::new(card)), CardExtras { shown, total, band }))
 }
 
-fn used_in(v: &Value) -> Result<Outcome> {
+fn hosts(v: &Value, k: &str) -> Result<Vec<Host>> {
     let mut hosts = Vec::new();
-    for h in array(v, "hosts")? {
+    for h in array(v, k)? {
         hosts.push(Host {
             ch: string(h, "character")?,
             direct: boolean(h, "direct")?,
@@ -417,7 +421,11 @@ fn used_in(v: &Value) -> Result<Outcome> {
             freq: opt_int(h, "newspaper_rank")?,
         });
     }
-    Ok(Outcome::UsedInKanji { ch: one_char(v, "character")?, hosts })
+    Ok(hosts)
+}
+
+fn used_in(v: &Value) -> Result<Outcome> {
+    Ok(Outcome::UsedInKanji { ch: one_char(v, "character")?, hosts: hosts(v, "hosts")? })
 }
 
 fn parse_outcome(v: &Value) -> Result<Remote> {
@@ -522,6 +530,35 @@ mod tests {
         assert!(text.contains("\n  Keyword: SYNTHETIC-KEYWORD\n  Frequency: server-band\n  On: ジ  Kun: とき\n"), "{text}");
         assert!(!text.contains("#42") && !text.contains("strokes"), "{text}");
         assert!(text.contains("\n\nVocabulary (1 of 321):") && text.contains("~60% じ") && text.contains("Rare: どき"), "{text}");
+    }
+
+    #[test]
+    fn component_only_marker_drives_component_of_section() {
+        let card = |marker: Option<Value>| {
+            let mut v = json!({
+                "kind": "kanji", "character": "堇", "in_kanjidic": false, "keyword": null,
+                "onyomi": [], "kunyomi": [], "meanings": [], "strokes": null, "grade": null, "jlpt": null,
+                "newspaper_rank": null, "tags": [], "estimated_frequency": null,
+                "reading_mix": {"major": [], "rare": []}, "components": [], "kanji_reading": null,
+                "vocabulary": [], "vocabulary_total": 0,
+                "used_in_kanji": [{"character": "謹", "direct": true, "meaning": "discreet", "newspaper_rank": 2068},
+                                  {"character": "饉", "direct": true, "meaning": null, "newspaper_rank": null}]
+            });
+            if let Some(m) = marker {
+                v["component_only"] = m;
+            }
+            interpret(200, v.to_string().as_bytes())
+        };
+        let text = |r: Remote| {
+            let (Outcome::Kanji(c), Some(x)) = (&r.outcome, &r.card) else { panic!() };
+            crate::kanji::format_card_parts(c, &x.shown, x.total, None)
+        };
+        let with = text(card(Some(json!(true))).unwrap());
+        assert!(with.contains("none recorded\n\nComponent of (no KanjiVG drawing of its own): 2 glyphs\n  謹  direct  rank 2,068 — discreet\n  饉  direct  unranked — (not in KANJIDIC)\n\nVocabulary"), "{with}");
+        // Older servers (no marker): same card without the section.
+        let without = text(card(None).unwrap());
+        assert!(!without.contains("Component of") && without.contains("none recorded\n\nVocabulary"), "{without}");
+        assert!(matches!(card(Some(json!(false))), Err(Error::Internal(_))));
     }
 
     #[test]

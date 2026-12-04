@@ -635,7 +635,8 @@ pub struct KanjiCard {
     pub vocabulary: Vec<crate::shares::GroupWord>,
     /// Some only on a component-only card: the glyph has neither a KANJIDIC entry nor
     /// its own KanjiVG drawing but is a literal named component of other glyphs
-    /// (e.g. 堇). Lists those hosts, as `--used-in-kanji` does.
+    /// (e.g. 堇). Lists those hosts that are single Han glyphs (the API's
+    /// `used_in_kanji`; JSON marks such cards `component_only: true`).
     pub component_of: Option<Vec<Host>>,
 }
 
@@ -751,7 +752,7 @@ pub fn card(conn: &Connection, ch: char, kanji_reading: Option<&str>) -> Result<
         components,
         kanji_reading: kanji_reading.map(str::to_string),
         vocabulary,
-        component_of: if component_only { Some(used_in(conn, ch)?) } else { None },
+        component_of: if component_only { Some(navigable_hosts(conn, ch)?) } else { None },
     }))
 }
 
@@ -916,6 +917,17 @@ pub fn format_used_in(ch: char, hosts: &[Host]) -> String {
         s.push_str(&host_row(h));
     }
     s
+}
+
+/// Reverse-component hosts that can open a card: single Han glyphs only (KanjiVG
+/// hosts always have a drawing, so each is card evidence). Order as `used_in`.
+pub fn navigable_hosts(conn: &Connection, ch: char) -> Result<Vec<Host>> {
+    let mut hosts = used_in(conn, ch)?;
+    hosts.retain(|h| {
+        let mut it = h.ch.chars();
+        matches!((it.next(), it.next()), (Some(c), None) if is_han(c))
+    });
+    Ok(hosts)
 }
 
 fn host_row(h: &Host) -> String {
@@ -1476,6 +1488,13 @@ Vocabulary (4 of 4):
         assert_eq!((v["kind"].as_str(), v["in_kanjidic"].as_bool(), v["keyword"].is_null()), (Some("kanji"), Some(false), true));
         assert_eq!(v["used_in_kanji"].as_array().unwrap().len(), 2);
         assert_eq!(crate::query::lookup_json(&conn, "堇", "auto", None, None, None).unwrap(), v);
+        assert_eq!(v["component_only"], true);
+        let kin = crate::query::lookup_json(&conn, "謹", "kanji", None, None, None).unwrap();
+        assert!(kin.get("component_only").is_none(), "marker only on fallback cards");
+        // Remote CLI renders the same card from the JSON.
+        let r = crate::remote::interpret(200, v.to_string().as_bytes()).unwrap();
+        let (crate::query::Outcome::Kanji(rc), Some(x)) = (&r.outcome, &r.card) else { panic!() };
+        assert_eq!(format_card_parts(rc, &x.shown, x.total, None), text);
         let dir = std::env::temp_dir().join(format!("jpdbalt-a55-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = dir.join(crate::keywords::DEFAULT_NAME);
