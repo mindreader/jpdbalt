@@ -123,8 +123,37 @@ pub struct EntryView {
     pub prefix: Option<Prefix>,
     /// Words found inside the selected form (see [`crate::compose`]).
     pub composed_of: Vec<crate::compose::Part>,
+    /// The exact kana the user typed, when it is an attributable written form of this
+    /// entry that is not itself a JMdict row (lookup context only; see [`display_form`]).
+    pub display_form: Option<DisplayForm>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayForm {
+    pub spelling: String,
+    /// That spelling's own attributed JPDB rank (kana evidence), not the entry's.
+    pub rank: Option<i64>,
+}
+
+/// Alias display for a selected entry: `q` exactly as typed (no romaji conversion,
+/// prefix, meaning or deinflection), all kana, differing from the entry spelling, not a
+/// JMdict row of the same sequence/reading, and recorded as kana evidence for exactly
+/// this sequence/reading in `spelling_rank`.
+pub fn display_form(conn: &Connection, q: &str, e: &Entry) -> Result<Option<DisplayForm>, Error> {
+    use wana_kana::IsJapaneseStr;
+    if q.is_empty() || q == e.spelling || !q.is_kana() {
+        return Ok(None);
+    }
+    let row: Option<i64> = conn
+        .prepare_cached(
+            "SELECT k.rank FROM spelling_rank k
+             WHERE k.seq = ?1 AND k.reading = ?2 AND k.spelling = ?3 AND k.kana_evidence = 1
+               AND NOT EXISTS (SELECT 1 FROM form f WHERE f.seq = ?1 AND f.reading = ?2 AND f.spelling = ?3)",
+        )?
+        .query_row(params![e.seq, e.reading, q], |r| r.get(0))
+        .optional()?;
+    Ok(row.map(|rank| DisplayForm { spelling: q.to_string(), rank: Some(rank) }))
+}
 #[derive(Debug, Clone)]
 pub enum Outcome {
     Shortlist(Matches),
@@ -252,8 +281,14 @@ fn word_lookup(conn: &Connection, q: &str, mode: Mode, reading: Option<&str>, pi
     };
     let via = m.vias.as_mut().and_then(|v| v[index].take());
     let entry = m.entries.swap_remove(index);
+    let alias = if m.matched.is_none() && m.prefix.is_none() && via.is_none() {
+        display_form(conn, q, &entry)?
+    } else {
+        None
+    };
     let mut v = view(conn, entry, via, mode == Mode::Vocabulary)?;
     v.prefix = m.prefix;
+    v.display_form = alias;
     Ok(Outcome::Entry(Box::new(v)))
 }
 
@@ -261,7 +296,7 @@ fn view(conn: &Connection, entry: Entry, via: Option<Via>, vocabulary: bool) -> 
     let shares = crate::shares::spelling_shares(conn, entry.seq, &entry.reading)?;
     let vocabulary = if vocabulary { Some(crate::vocabulary(conn, &entry.spelling, &entry.reading)?) } else { None };
     let composed_of = crate::compose::compose(conn, &entry.spelling, &entry.reading, entry.ruby.as_deref())?;
-    Ok(EntryView { entry, via, shares, vocabulary, prefix: None, composed_of })
+    Ok(EntryView { entry, via, shares, vocabulary, prefix: None, composed_of, display_form: None })
 }
 
 /// Exact form by its stable ID tuple; no normalization, no inflection.
@@ -368,6 +403,9 @@ fn entry_view_json(conn: &Connection, v: &EntryView) -> Result<Value, Error> {
         "composed_of": v.composed_of.iter().map(|p| json!({"id": id(p.seq, &p.spelling, &p.reading), "gloss": p.gloss})).collect::<Vec<_>>(),
     });
     add_prefix(&mut out, &v.prefix);
+    if let (Some(d), Some(o)) = (&v.display_form, out.as_object_mut()) {
+        o.insert("display_form".into(), json!({"spelling": d.spelling, "rank": d.rank}));
+    }
     Ok(out)
 }
 

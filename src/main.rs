@@ -306,6 +306,9 @@ fn print_outcome(word: &str, outcome: &Outcome) {
             if let Some(via) = &v.via {
                 println!("{surface} ← {} ({})", via.base, via.label());
             }
+            if let Some(d) = &v.display_form {
+                println!("{}", jpdbalt::format_display_form(d, e));
+            }
             println!("{}", jpdbalt::format_entry(e));
             if !v.composed_of.is_empty() {
                 let parts: Vec<_> =

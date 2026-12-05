@@ -309,6 +309,31 @@ fn real_archives_import_and_exact_lookup() {
         assert_eq!(e["id"], *id);
     }
 
+    // display_form: exact typed kana alias attributable to the selected seq/reading only.
+    let fk = lj("ふくれる", "auto", None, None, None).unwrap();
+    assert_eq!(fk["id"], json!({"seq": 1602550, "spelling": "膨れる", "reading": "ふくれる"}));
+    assert_eq!((fk["rank"].as_i64(), fk["ruby"].as_str()), (Some(8942), Some("膨[ふく] れる")), "canonical data unchanged");
+    assert_eq!(fk["display_form"], json!({"spelling": "ふくれる", "rank": 19585}));
+    assert_eq!(lj("ふくれる", "vocabulary", None, Some(1), None).unwrap()["display_form"], fk["display_form"]);
+    let mut without = fk.clone();
+    without.as_object_mut().unwrap().remove("display_form");
+    let canon = lj("膨れる", "auto", None, None, None).unwrap();
+    assert!(canon.get("display_form").is_none());
+    assert_eq!(without, canon, "alias changes nothing else");
+    for (q, mode, pick) in [("fukureru", "auto", None), ("ふくれた", "auto", None), ("swell", "meaning", Some(1)),
+                            ("いる", "auto", Some(3)), ("くれる", "auto", Some(1)), ("ふくれるか", "auto", None)] {
+        let v = lj(q, mode, None, pick, None).unwrap();
+        assert!(v.get("display_form").is_none(), "{q} {mode} {pick:?}");
+    }
+    // Shortlists never carry it; a homophone group shows only its own attributed rank.
+    assert!(lj("くれる", "auto", None, None, None).unwrap().get("display_form").is_none());
+    let kure2 = lj("くれる", "auto", None, Some(2), None).unwrap();
+    assert_eq!((kure2["id"]["spelling"].as_str(), kure2["display_form"]["rank"].as_i64()), (Some("暮れる"), Some(66301)));
+    // Stable entry by ID has no lookup context.
+    for voc in [false, true] {
+        assert!(query::entry_json(&conn, 1602550, "膨れる", "ふくれる", voc).unwrap().get("display_form").is_none());
+    }
+
     // Auto prefix fallback: whole query first, then the longest leading Japanese prefix.
     let pre = lj("行ってしまいましょうか", "auto", None, None, None).unwrap();
     assert_eq!((pre["kind"].as_str(), pre["matched_surface"].as_str(), pre["remainder"].as_str()),

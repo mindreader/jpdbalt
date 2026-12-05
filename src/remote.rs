@@ -348,6 +348,10 @@ fn entry(v: &Value) -> Result<Outcome> {
         vocabulary,
         prefix: prefix(v)?,
         composed_of,
+        display_form: match v.get("display_form") {
+            None | Some(Value::Null) => None,
+            Some(d) => Some(crate::query::DisplayForm { spelling: string(d, "spelling")?, rank: opt_int(d, "rank")? }),
+        },
     })))
 }
 
@@ -607,5 +611,18 @@ mod tests {
             "小学校【しょうがっこう】 JMdict 1347870  JPDB rank 2,883  ruby 小[しょう] 学[がっ] 校[こう]\n  1. (n) primary school; elementary school"
         );
         assert_eq!(v.prefix.unwrap().remainder, "か");
+        assert!(v.display_form.is_none(), "older payloads without the field still parse");
+    }
+
+    #[test]
+    fn display_form_round_trips_to_cli_heading() {
+        let r = ok(json!({"kind": "entry", "id": {"seq": 1602550, "spelling": "膨れる", "reading": "ふくれる"},
+            "rank": 8942, "ruby": "膨[ふく] れる", "senses": [{"no": 1, "tags": ["v1"], "glosses": ["to swell"]}],
+            "inflection": null, "spelling_shares": [], "vocabulary": null, "kanji_keywords": {}, "composed_of": [],
+            "display_form": {"spelling": "ふくれる", "rank": 19585}}));
+        let Outcome::Entry(v) = r.outcome else { panic!() };
+        let d = v.display_form.as_ref().unwrap();
+        assert_eq!(crate::format_display_form(d, &v.entry), "ふくれる  JPDB rank 19,585  (written form of 膨れる【ふくれる】)");
+        assert_eq!((v.entry.spelling.as_str(), v.entry.jpdb_rank, v.entry.ruby.as_deref()), ("膨れる", Some(8942), Some("膨[ふく] れる")));
     }
 }

@@ -579,6 +579,13 @@ pub fn format_choice(n: usize, e: &Entry) -> String {
     s
 }
 
+/// Heading for a typed kana spelling shown in place of the entry's own headword: its
+/// own rank, no ruby; the canonical entry follows unchanged.
+pub fn format_display_form(d: &query::DisplayForm, e: &Entry) -> String {
+    let rank = d.rank.map_or("unranked".to_string(), |r| format!("JPDB rank {}", group_digits(r)));
+    format!("{}  {rank}  (written form of {}【{}】)", d.spelling, e.spelling, e.reading)
+}
+
 pub fn format_entry(e: &Entry) -> String {
     let mut s = format!("{}【{}】 JMdict {}", e.spelling, e.reading, e.seq);
     if let Some(rank) = e.jpdb_rank {
